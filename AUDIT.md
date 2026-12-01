@@ -19,7 +19,7 @@ The result is v5.3.
 | Forecast horizons | all identical | **distinct** |
 | CSV cadence | gaps of 2–21 s | **even 2 s** |
 | Gate counting, sequential | 0 counted | **3 of 3, both modes** |
-| Gate counting, simultaneous | 0 counted | 2-3 of 3 — see below |
+| Gate counting, simultaneous | 0 counted | **3 of 3, both modes** — after CM-30 |
 
 ---
 
@@ -156,6 +156,31 @@ side-change test read that as a crossing, producing phantom exits during a
 one-way flow.
 *Fixed:* a track whose anchor moves more than `MAX_JUMP_PX` (220 px) between
 analysed frames is treated as a new track and re-seeded rather than counted.
+*Later finding:* ByteTrack never reuses an ID within a run; the reassignment
+seen here was CM-30, which reset the tracker every frame. The guard stays as a
+backstop against phantom counts.
+
+### Found after the audit
+
+**CM-30 — the tracker was reset on every frame.** `DetectionWorker._warm_up`
+called `body_yolo.track(..., persist=False)`. ultralytics binds `persist` once,
+on a model's **first** `track()` call, into an `on_predict_start` callback that
+runs before every later call (`register_tracker` in
+`ultralytics/trackers/track.py`; `Model.track` only registers it when the
+predictor has no trackers yet). The warm-up is that first call, so the
+`persist=True` passed on every live frame was ignored: each frame started a
+fresh ByteTrack, IDs were handed out 1..N anew, and one ID hopped between
+different people. A lone walker kept ID 1 by accident, which is why sequential
+gate crossings always passed. Gate counting, box smoothing and the centre
+tracker all key on these IDs.
+
+Found in the v3 copy of this code (same path): raw tracker output from the live
+app showed IDs 1..8 reassigned to different boxes every frame, while ByteTrack
+run offline on the same clip, with no warm-up, was stable.
+
+*Fixed:* the warm-up uses `persist=True`. The simultaneous gate case (three
+walkers crossing together) now gives entry=3 exit=0 in plain and sliced mode on
+3 of 3 runs, one of them with cuDNN autotuning on, and is asserted.
 
 **CM-29 — enabling optical flow starved the detector.** Fixing CM-07 (feeding
 real frames to the anomaly detector) introduced a regression of its own: dense
@@ -213,21 +238,18 @@ Deliberately not done, and why:
   MAE against. That needs ~200 hand-counted frames from your own cameras — a
   data task, not a code task, and the one thing that would let you tell whether
   a future change helps or hurts accuracy.
-- **Gate accuracy in dense flow — measured, and it is the real limit.** The
-  suite now runs the crowded case and prints the result instead of asserting on
-  it. With three walkers crossing together at the same speed, ByteTrack swaps
-  their IDs: a trace showed one ID credited with two crossings while a third
-  walker was never counted, and a single ID's reported x jumping 375 px between
-  consecutive frames. BoT-SORT behaves the same. Turning cuDNN autotuning off
-  was enough to flip the total between 2 and 3 — and the run that produced 3 was
-  right only by cancellation, not because it counted correctly.
+- **Gate accuracy in dense flow on real footage — unmeasured.** This bullet
+  used to call simultaneous crossings the real limit: with three walkers
+  crossing together, one ID was credited with two crossings while a third
+  walker went uncounted, one ID's x jumped 375 px between consecutive frames,
+  and toggling cuDNN autotuning flipped the total. That was put down to
+  ByteTrack swapping IDs and judged to need re-identification. It was CM-30.
+  With it fixed, the synthetic case counts exactly and is asserted. What
+  remains open is real dense two-way flow with occlusion, which no test covers
+  yet.
 
-  So the honest statement is: gate counting is dependable when people cross one
-  at a time or clearly separated, and is not dependable for dense simultaneous
-  flow. Closing that gap needs appearance-based re-identification, not threshold
-  tuning. Until then the asserted tests cover what the system can actually
-  guarantee, and the crowded case is reported so a regression there is visible
-  without failing the suite for unrelated reasons.
+  Do **not** tune a bad count away by lowering `MIN_CROSS_FRAMES` or raising
+  `MAX_JUMP_PX` — those guards are what suppress phantom counts.
 - **Head detection via a full pose model.** Running `yolov8s-pose` purely to get
   head centres costs ~17–34 ms/frame. Deriving the head from the upper part of
   the body box, or training a dedicated head detector, would reclaim most of it.

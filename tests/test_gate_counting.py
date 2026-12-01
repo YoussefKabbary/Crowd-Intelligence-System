@@ -162,23 +162,30 @@ def main() -> int:
             elif not ok:
                 failures.append(f"{tag}/{expected}: entry={entry} exit={exit_}")
 
-    # ── Reported, not asserted: simultaneous crossings ───────
-    # Three walkers of the same size at the same speed in the same direction is
-    # close to the worst case for a motion-only tracker. It swaps their IDs, and
-    # gate counting is identity-based, so the total is not reliable: observed
-    # runs credit one ID with two crossings and miss another walker entirely,
-    # landing on the right total only by cancellation. Asserting on it would
-    # make the suite pass or fail on unrelated changes — turning cuDNN
-    # autotuning off was enough to flip it — so it is measured and printed
-    # instead. Treat a number far from the expectation as a signal to look at
-    # tracker choice or re-identification, not as a broken gate.
+    # ── Asserted: walkers cross together ─────────────────────
+    # Three walkers share the frame, moving at the same speed in the same
+    # direction. This case used to be reported only: it credited one ID with
+    # two crossings, missed another walker, and flipped with cuDNN autotuning,
+    # which was blamed on ByteTrack swapping IDs. The real cause was
+    # DetectionWorker._warm_up calling track(persist=False). ultralytics binds
+    # `persist` on a model's first track() call, so every later frame rebuilt
+    # the tracker and handed out ids 1..N afresh. A lone walker kept id 1 by
+    # accident, which is why the sequential case always passed. If this fails,
+    # first check that track ids persist between frames, before blaming the
+    # tracker.
     print()
-    print("  Simultaneous crossings (reported — see comment in main())")
+    print("  Simultaneous crossings (asserted)")
     for slicing in (False, True):
         entry, exit_, saw_ids, max_tracked = run_case(3, slicing, sequential=False)
         tag = "sliced" if slicing else "plain "
+        ok = saw_ids and entry == 3 and exit_ == 0
         print(f"    [{tag}] expect entry=3 exit=0 -> "
-              f"got entry={entry} exit={exit_} | tracked_ids={max_tracked}")
+              f"got entry={entry} exit={exit_} | tracked_ids={max_tracked} "
+              f"{'OK' if ok else 'FAIL'}")
+        if not saw_ids:
+            failures.append(f"{tag}/simultaneous: tracking lost (no track IDs seen)")
+        elif not ok:
+            failures.append(f"{tag}/simultaneous: entry={entry} exit={exit_}")
 
     print()
     if failures:
@@ -186,7 +193,7 @@ def main() -> int:
         for f in failures:
             print("  -", f)
         return 1
-    print("all asserted gate cases passed")
+    print("all gate cases passed")
     return 0
 
 

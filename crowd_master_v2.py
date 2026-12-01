@@ -2288,8 +2288,15 @@ class DetectionWorker(threading.Thread):
             t0 = time.perf_counter()
             w = cv2.resize(self.warmup_frame, (self._cur_w, self._cur_h))
             for _ in range(1):
+                # ★ FIX: was persist=False. ultralytics binds `persist` once, on
+                # the FIRST track() call of a model, into an on_predict_start
+                # callback that runs before every later call — the persist=True
+                # passed per frame afterwards is ignored. Warming up with False
+                # rebuilt the tracker on every live frame, so ids were handed
+                # out 1..N afresh each frame and one id hopped between people.
+                # Gate counts, box smoothing and the centre tracker key on them.
                 self.body_yolo.track(
-                    w, classes=[0], persist=False, verbose=False,
+                    w, classes=[0], persist=True, verbose=False,
                     tracker=self.cfg.TRACKER,
                     conf=self.cfg.BODY_CONF_BASE, iou=self.cfg.BODY_IOU)
                 self.head_det.detect(w, use_tta=False)

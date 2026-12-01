@@ -56,9 +56,9 @@ def build(out_path: str, n_people: int = 3, w: int = 1280, h: int = 720,
 
     sequential=False packs the walkers 34 frames apart while each takes about 90
     frames to cross, so all of them share the frame, moving at the same speed in
-    the same direction. That is close to the worst case for a motion-only
-    tracker: it cannot tell them apart and swaps their IDs, which makes an exact
-    gate count impossible. Worth measuring, not fair to assert on.
+    the same direction. The tracker has to keep three IDs apart for the count to
+    be exact. (This was once thought impossible for ByteTrack; the failures were
+    a warm-up bug that reset the tracker every frame — see the test.)
 
     sequential=True lets each walker finish before the next appears, so identity
     is unambiguous and the resulting count is a property of the gate logic alone.
@@ -77,10 +77,8 @@ def build(out_path: str, n_people: int = 3, w: int = 1280, h: int = 720,
             raise SystemExit(f"person crop yields {n_pp} detections, expected 1")
 
     # Give each walker its own size, depth and colour. Pixel-identical clones at
-    # the same height are an adversarial case for any tracker — with nothing to
-    # distinguish them, ByteTrack swaps their IDs as they pass, which is a
-    # property of the test footage rather than a defect in the counter. Real
-    # people differ; the walkers here do too.
+    # the same height are an adversarial case for any tracker, and not what a
+    # camera sees. Real people differ; the walkers here do too.
     variants = []
     for i in range(n_people):
         scale = 0.82 + 0.18 * i

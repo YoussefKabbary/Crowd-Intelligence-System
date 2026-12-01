@@ -128,11 +128,11 @@ venv\Scripts\python.exe tools\make_demo.py --showcase --video your_clip.mp4
 
 This project keeps its measurements in the open, including the unflattering ones.
 
-> **Gate counting depends on tracker identity.** It is dependable when people
-> cross one at a time or clearly separated — a doorway, a turnstile, a corridor.
-> It is **not** dependable for dense two-way flow through a wide opening, because
-> the count is only as good as the tracker's ability to keep one ID on one
-> person. [Measured and explained below](#what-gate-counting-can-and-cannot-do).
+> **Gate counting depends on tracker identity.** The count is only as good as
+> the tracker's ability to keep one ID on one person. On the synthetic test
+> clips it is exact both for people crossing one at a time and for several
+> crossing together. Dense two-way flow through a wide opening on real footage
+> has not been measured. [Details below](#what-gate-counting-can-and-cannot-do).
 
 > **Detection accuracy on real footage is unmeasured.** Every published figure
 > here is a speed measurement. There is a harness for measuring accuracy
@@ -319,22 +319,25 @@ It runs two groups:
 **Sequential crossings — asserted.** People cross one at a time, so identity is
 unambiguous and the count must match exactly.
 
-**Simultaneous crossings — reported only.** Several people crossing together at
-the same speed is close to the worst case for a motion-only tracker: it swaps
-their IDs, and gate counting is identity-based, so the total is not dependable.
-Observed runs credit one ID with two crossings while missing another walker
-outright. The number is printed rather than asserted, because it moves with
-changes that have nothing to do with the gate — switching cuDNN autotuning off
-was enough to flip it. A number far from the expectation is a hint to look at
-tracker choice or re-identification, not evidence of a broken gate.
+**Simultaneous crossings — asserted.** Three people cross together at the same
+speed and must be counted exactly. This case used to be reported only, because
+its total was unreliable: runs credited one ID with two crossings while missing
+another walker, and switching cuDNN autotuning off was enough to flip the
+result. That was blamed on the tracker swapping IDs. It was a bug. The
+detection worker's warm-up called `track(persist=False)`, and ultralytics fixes
+`persist` on a model's first `track()` call, so every later frame started a
+fresh tracker and IDs were reassigned each frame. A lone walker kept ID 1 by
+accident, which is why the sequential case always passed. With the warm-up
+fixed, the case gives entry=3 exit=0 in both plain and sliced mode.
 
 ### What gate counting can and cannot do
 
-It is dependable when people cross a line one at a time or clearly separated —
-a doorway, a turnstile, a corridor. It is **not** dependable for dense two-way
-flow through a wide opening, because the count is only as good as the tracker's
-ability to keep one ID on one person. Fixing that properly means
-re-identification (appearance features), not tuning thresholds.
+Counting is identity-based: a crossing is a tracker ID changing sides of the
+line, so the count is only as good as the tracker's ability to keep one ID on
+one person. On the synthetic test clips that holds both for people crossing one
+at a time and for several crossing together. Dense two-way flow through a wide
+opening on real footage, where people occlude each other, merge and separate,
+has not been measured. Measure it before trusting a count there.
 
 ## Measuring accuracy
 
