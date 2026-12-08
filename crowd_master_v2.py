@@ -45,7 +45,7 @@
 """
 
 import cv2, csv, os, re, sys, time, logging, math, threading, pickle
-import warnings, random, queue, json, subprocess, tempfile, shutil
+import warnings, random, queue, json, subprocess, shutil
 import numpy as np
 from datetime import datetime, timedelta
 from collections import defaultdict, deque
@@ -425,10 +425,30 @@ class Config:
     else:
         DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # ── FP16 (half precision) — 2× faster on GPU, no accuracy loss ──
-    # Automatically enabled when CUDA is available.
-    # Set CROWD_MASTER_FP16=0 to force disable.
-    USE_FP16 = (DEVICE == "cuda") and (os.getenv("CROWD_MASTER_FP16", "1") != "0")
+    # ── FP16 (half precision) ────────────────────────────────
+    # Off by default; CROWD_MASTER_FP16=1 turns it on (CUDA only). It takes
+    # effect only because every YOLO call passes its precision (see yolo_kw):
+    # model.half() on the weights alone is undone by ultralytics, which
+    # rebuilds the backend in FP32 unless the precision reaches the call — the
+    # earlier code logged FP16 while running FP32.
+    # Measured with tools/bench_speed.py on an RTX 3050 laptop, 1000 frames:
+    # body inference 9.5 ms FP32 vs 10.5 ms FP16. At batch size 1 a model
+    # this small is bound by kernel launches, not arithmetic, so FP16 buys
+    # nothing here. Re-measure before turning it on for another GPU.
+    USE_FP16 = (DEVICE == "cuda") and (os.getenv("CROWD_MASTER_FP16", "0") == "1")
+
+    # ── Network input size ───────────────────────────────────
+    # Frames are resized to INFER_W x INFER_H (960x540) for drawing and
+    # tracking, then letterboxed to this size for the network. Before this
+    # was passed, ultralytics silently used its default of 640.
+    # Measured with tools/bench_speed.py (body+head, conf 0.25, 300 frames):
+    #   glasgow  20 people/frame:  640 -> 19.7 found, 35.5 ms   960 -> 22.2, 44.0 ms
+    #   shibuya  sparse, distant:  640 ->  3.6 found, 30.1 ms   960 ->  5.6, 41.7 ms
+    # 960 finds more of the small, distant people the counter exists for, for
+    # about 9-12 ms more per frame. These are detections, not verified
+    # matches: precision still needs labelled frames (tests/measure_accuracy).
+    # CROWD_MASTER_IMGSZ=640 restores the old speed.
+    IMGSZ = int(os.getenv("CROWD_MASTER_IMGSZ", "960"))
 
     # ── Adaptive resolution ───────────────────────────────────
     # If FPS drops below target, inference resolution is reduced.
@@ -543,14 +563,13 @@ class Gate:
                      fused_cx: Optional[int], fused_cy: Optional[int],
                      cross_dist: int = 55) -> Optional[str]:
         cx, cy = None, None
-        anchor_used = "none"
         for (ax, ay, lbl) in [
             (fused_cx, fused_cy, "fused"),
             (body_cx,  body_cy,  "body"),
             (head_cx,  head_cy,  "head"),
         ]:
             if ax is not None and ay is not None:
-                cx, cy, anchor_used = ax, ay, lbl
+                cx, cy = ax, ay
                 break
 
         if cx is None:
@@ -794,7 +813,7 @@ class GateManager:
         for gate in self.gates:
             gate.prune(live_ids)
 
-        for i, (box, tid) in enumerate(zip(body_boxes_orig, body_ids)):
+        for box, tid in zip(body_boxes_orig, body_ids):
             bcx = int((box[0]+box[2]) / 2)
             bcy = int((box[1]+box[3]) / 2)
 
@@ -1180,6 +1199,15 @@ class PanZoomView:
         return img
 
 
+def yolo_kw(cfg) -> dict:
+    """Arguments every YOLO call needs so it runs the way Config says.
+
+    ultralytics 8.4 replaced `half` with `quantize` (16 = FP16, None = FP32)
+    and warns on every call that still passes `half`, so it is not used.
+    """
+    return {"quantize": 16 if cfg.USE_FP16 else None, "imgsz": int(cfg.IMGSZ)}
+
+
 # ══════════════════════════════════════════════════════════════
 #  SLICED INFERENCE
 # ══════════════════════════════════════════════════════════════
@@ -1190,7 +1218,8 @@ class SlicedInference:
         self.overlap = overlap
 
     def detect(self, model, frame: np.ndarray,
-               conf: float, iou: float, device: str) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+               conf: float, iou: float, device: str,
+               half: bool = False) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         h, w = frame.shape[:2]
         step_y = int(h / self.rows * (1 - self.overlap / (self.rows+1)))
         step_x = int(w / self.cols * (1 - self.overlap / (self.cols+1)))
@@ -1207,7 +1236,8 @@ class SlicedInference:
                 y2 = min(y1 + tile_h, h)
                 x2 = min(x1 + tile_w, w)
                 tile = frame[y1:y2, x1:x2]
-                res = model(tile, classes=[0], conf=conf, iou=iou, verbose=False)
+                res = model(tile, classes=[0], conf=conf, iou=iou, verbose=False,
+                            quantize=16 if half else None)
                 if res[0].boxes is not None and len(res[0].boxes) > 0:
                     boxes = res[0].boxes.xyxy.cpu().numpy().copy()
                     confs = res[0].boxes.conf.cpu().numpy()
@@ -1365,8 +1395,13 @@ class HeadDetector:
 
     def __init__(self, model_path: str, device: str,
                  conf: float = 0.18, iou: float = 0.30,
-                 persist_frames: int = 6):
+                 persist_frames: int = 6, predict_kw: Optional[dict] = None):
         self.model          = YOLO(model_path).to(device)
+        try:
+            self.model.model.fuse()     # Conv+BN fusion, same as the body model
+        except Exception:
+            pass
+        self.predict_kw     = dict(predict_kw or {})
         self.conf           = conf
         self.iou            = iou
         self.persist_frames = persist_frames
@@ -1427,7 +1462,8 @@ class HeadDetector:
         return centers, len(centers)
 
     def _detect_raw(self, frame: np.ndarray) -> List[Tuple[int,int,float]]:
-        res = self.model(frame, conf=self.conf, iou=self.iou, verbose=False)
+        res = self.model(frame, conf=self.conf, iou=self.iou, verbose=False,
+                         **self.predict_kw)
         out: List[Tuple[int,int,float]] = []
         if res[0].keypoints is None or res[0].keypoints.xy is None:
             return out
@@ -2036,7 +2072,7 @@ class DetectionWorker(threading.Thread):
             res = self.body_yolo.track(
                 small, classes=[0], persist=True, verbose=False,
                 tracker=self.cfg.TRACKER,
-                conf=conf, iou=self.cfg.BODY_IOU)
+                conf=conf, iou=self.cfg.BODY_IOU, **yolo_kw(self.cfg))
             bi = np.zeros((0, 4), dtype=np.float32); bc = None; body_ids = None
             if res[0].boxes is not None and len(res[0].boxes) > 0:
                 bi = res[0].boxes.xyxy.cpu().numpy()
@@ -2058,7 +2094,8 @@ class DetectionWorker(threading.Thread):
             if want_slice:
                 sb, sc_ = self.slicer.detect(
                     self.aux_yolo, small,
-                    conf, self.cfg.BODY_IOU, self.cfg.DEVICE)
+                    conf, self.cfg.BODY_IOU, self.cfg.DEVICE,
+                    half=self.cfg.USE_FP16)
                 if len(sb):
                     extra_boxes.append(sb)
                     extra_confs.append(sc_ if sc_ is not None
@@ -2067,7 +2104,8 @@ class DetectionWorker(threading.Thread):
             if self.use_tta:
                 fr2 = cv2.flip(small, 1)
                 r2  = self.aux_yolo(fr2, classes=[0], conf=conf,
-                                    iou=self.cfg.BODY_IOU, verbose=False)
+                                    iou=self.cfg.BODY_IOU, verbose=False,
+                                    **yolo_kw(self.cfg))
                 if r2[0].boxes is not None and len(r2[0].boxes) > 0:
                     src = r2[0].boxes.xyxy.cpu().numpy()
                     # ★ FIX: the old un-mirror overwrote fb[:,0] and then read it
@@ -2259,8 +2297,6 @@ class DetectionWorker(threading.Thread):
             t0 = time.perf_counter()
             m = YOLO(self.cfg.BODY_MODEL)
             m.to(self.cfg.DEVICE)
-            if self.cfg.USE_FP16:
-                m.model.half()
             try:
                 m.model.fuse()
             except Exception:
@@ -2298,7 +2334,8 @@ class DetectionWorker(threading.Thread):
                 self.body_yolo.track(
                     w, classes=[0], persist=True, verbose=False,
                     tracker=self.cfg.TRACKER,
-                    conf=self.cfg.BODY_CONF_BASE, iou=self.cfg.BODY_IOU)
+                    conf=self.cfg.BODY_CONF_BASE, iou=self.cfg.BODY_IOU,
+                    **yolo_kw(self.cfg))
                 self.head_det.detect(w, use_tta=False)
             self.head_det._tracks.clear()
             self.center_tracker = CenterTracker(
@@ -2852,7 +2889,7 @@ class AutoRetrainer(threading.Thread):
         loader = DataLoader(TensorDataset(imgs, counts),
                             batch_size=16, shuffle=True)
         with self._lock:
-            for ep in range(1, self.cfg.RETRAIN_EPOCHS + 1):
+            for _ in range(self.cfg.RETRAIN_EPOCHS):
                 self.model.train(); ep_loss = 0.0
                 for xb, yb in loader:
                     xb, yb = xb.to(device), yb.to(device)
@@ -3589,7 +3626,6 @@ def generate_pdf_report(peak_track: PeakTimeTracker,
     if peak_track.sc:
         txt(img, "PEAK CROWD ANALYSIS", 40, cy_off+8, 0.55, (50,50,150), 2)
         cy_off += 36
-        max_sec    = max(peak_track.sc.keys())
         all_c      = [v for vals in peak_track.sc.values() for v in vals]
         peak_val   = int(max(all_c))
         txt(img, f"Peak: {peak_val} people", 55, cy_off, 0.50, (200,0,0))
@@ -3900,7 +3936,6 @@ class VideoLauncher:
         DARK2  = "#16213e"
         BTN_BG = "#0f3460"
         FONT   = ("Segoe UI", 10)
-        BOLD   = ("Segoe UI", 11, "bold")
 
         style = ttk.Style()
         style.theme_use("clam")
@@ -4132,8 +4167,7 @@ def run(cfg: Config):
     body_yolo = YOLO(cfg.BODY_MODEL)
     body_yolo.to(cfg.DEVICE)
     if cfg.USE_FP16:
-        body_yolo.model.half()   # FP16 — 2× faster on GPU
-        logger.info("Body YOLO: FP16 enabled")
+        logger.info("Body YOLO: FP16 (quantize=16 on every call)")
     try:
         body_yolo.model.fuse()   # fuse Conv+BN layers for faster inference
         logger.info("Body YOLO: layers fused")
@@ -4143,7 +4177,8 @@ def run(cfg: Config):
     loader.step(f"Loading Head Detector ({cfg.HEAD_MODEL})...")
     head_det = HeadDetector(cfg.HEAD_MODEL, cfg.DEVICE,
                             cfg.HEAD_CONF_BASE, cfg.HEAD_IOU,
-                            cfg.HEAD_PERSIST_FRAMES)
+                            cfg.HEAD_PERSIST_FRAMES,
+                            predict_kw=yolo_kw(cfg))
 
     fusion      = DetectionFusion(cfg.FUSION_DIST)
     slicer      = SlicedInference(cfg.SLICE_ROWS, cfg.SLICE_COLS, cfg.SLICE_OVERLAP)

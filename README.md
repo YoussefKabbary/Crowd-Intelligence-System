@@ -26,10 +26,10 @@
 
 <table>
 <tr>
-<td width="25%" align="center"><h3>43–72 ms</h3><sub>per frame<br>laptop RTX 3050</sub></td>
-<td width="25%" align="center"><h3>~20 /s</h3><sub>detections<br>960×540, FP16</sub></td>
-<td width="25%" align="center"><h3>11 s</h3><sub>launch to first<br>detection</sub></td>
-<td width="25%" align="center"><h3>28</h3><sub>defects found,<br>documented, fixed</sub></td>
+<td width="25%" align="center"><h3>~44 ms</h3><sub>body + head detection<br>960 px input, RTX 3050</sub></td>
+<td width="25%" align="center"><h3>+13–56 %</h3><sub>more people found<br>than at 640 px</sub></td>
+<td width="25%" align="center"><h3>6 / 6</h3><sub>gate-counting<br>regression cases pass</sub></td>
+<td width="25%" align="center"><h3>28</h3><sub>issues audited<br>and fixed</sub></td>
 </tr>
 </table>
 
@@ -202,7 +202,8 @@ Everything is overridable by environment variable — no code edits needed.
 | `CROWD_MASTER_CAMERA_URL` | — | RTSP URL |
 | `CROWD_MASTER_DATA_DIR` | `./DATA` | all outputs, logs and reports |
 | `CROWD_MASTER_DEVICE` | auto | `cuda` \| `cpu` |
-| `CROWD_MASTER_FP16` | `1` | half precision on GPU |
+| `CROWD_MASTER_FP16` | `0` | `1` = half precision on GPU (measured no faster on an RTX 3050, see below) |
+| `CROWD_MASTER_IMGSZ` | `960` | network input size; `640` is faster and finds fewer distant people |
 | `CROWD_MASTER_BODY_MODEL` | `yolov8s.pt` | body detector weights |
 | `CROWD_MASTER_HEAD_MODEL` | `yolov8s-pose.pt` | pose model used for heads |
 | `CROWD_MASTER_TRACKER` | `bytetrack.yaml` | or `botsort.yaml` |
@@ -229,9 +230,46 @@ Everything is overridable by environment variable — no code edits needed.
 
 ### Model choice
 
-On the RTX 3050 this project targets, `yolov8s` is **faster** than `yolov8n`
-(18.6 ms vs 25.0 ms at 960×540 FP16) — the nano model is too small to keep the
-GPU busy. `s` is therefore the default for both detectors.
+Measured with `tools/bench_speed.py` on the Glasgow crowd clip (about 22 people
+in view), 500 frames, 960 px input, FP32, RTX 3050 laptop:
+
+| Models | body + head per frame | people found per frame |
+|---|---|---|
+| `yolov8s` + `yolov8s-pose` (default) | 44.4 ms | 22.5 |
+| `yolov8n` + `yolov8n-pose` | 39.6 ms | 21.3 |
+
+`s` costs about 5 ms more and finds about 5 % more people, so it stays the
+default. An earlier version of this README said `s` was the faster of the two;
+that was measured while the input size and precision were not what the README
+claimed (next section), and it no longer holds.
+
+### Input size and precision, measured
+
+Earlier versions said inference ran at 960×540 in FP16. It ran at **640 in FP32**:
+no `imgsz` was passed, so ultralytics used its default of 640, and the
+`model.half()` call was undone because the precision never reached the predict
+call. Both are now explicit settings (`CROWD_MASTER_IMGSZ`, `CROWD_MASTER_FP16`)
+and `tools/bench_speed.py` prints what actually ran.
+
+| Clip | 640 px: people / ms | 960 px: people / ms |
+|---|---|---|
+| Glasgow, dense | 19.7 / 35.5 | 22.2 / 44.0 |
+| Shibuya, small distant people | 3.6 / 30.1 | 5.6 / 41.7 |
+| Sparse corridor | 0.7 / 31.0 | 0.8 / 40.4 |
+
+960 is the new default: it finds 13–56 % more people where they are small or
+far away, for about 9–12 ms more per frame. These are detections at conf 0.25,
+not verified matches; precision needs labelled frames
+(`tests/measure_accuracy.py`).
+
+FP16 is now off by default because it did not help here: body inference took
+9.5 ms in FP32 and 10.5 ms in FP16 over 1000 frames. At batch size 1 a model
+this small is limited by kernel launches rather than arithmetic. Turn it on with
+`CROWD_MASTER_FP16=1` and re-measure on a different GPU.
+
+```
+venv\Scripts\python.exe tools\bench_speed.py clip.mp4 500
+```
 
 ### Startup time
 

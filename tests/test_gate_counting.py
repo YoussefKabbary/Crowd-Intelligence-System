@@ -20,7 +20,6 @@ TMP = Path(tempfile.mkdtemp(prefix="crowdmaster_gate_"))
 os.environ["CROWD_MASTER_DATA_DIR"] = str(TMP)
 
 import cv2
-import numpy as np
 import importlib.util
 
 spec = importlib.util.spec_from_file_location("cm", ROOT / "crowd_master_v2.py")
@@ -80,7 +79,7 @@ def get_models(cfg):
         _MODELS["aux"] = aux
         _MODELS["head"] = cm.HeadDetector(
             cfg.HEAD_MODEL, cfg.DEVICE, cfg.HEAD_CONF_BASE,
-            cfg.HEAD_IOU, cfg.HEAD_PERSIST_FRAMES)
+            cfg.HEAD_IOU, cfg.HEAD_PERSIST_FRAMES, predict_kw=cm.yolo_kw(cfg))
     return _MODELS["body"], _MODELS["head"], _MODELS["aux"]
 
 

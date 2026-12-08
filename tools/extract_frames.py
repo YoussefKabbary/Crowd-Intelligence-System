@@ -20,7 +20,6 @@ what the system will actually watch, and every future change becomes measurable.
 """
 import argparse
 import csv
-import sys
 from pathlib import Path
 
 import cv2

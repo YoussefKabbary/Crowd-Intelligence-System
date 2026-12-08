@@ -212,6 +212,14 @@ Count-based alerts still evaluate every tick.
 
 ## Measurements worth keeping
 
+> **Correction (after-enhancement branch).** The numbers in this audit were
+> taken with 960×540 *frames*, but the models resized them to 640 px and ran in
+> FP32: no `imgsz` reached the predict call, and the `model.half()` call was
+> undone by ultralytics. The "FP16" labels below are therefore wrong, and the
+> `s`-faster-than-`n` result does not hold at a real 960 px input (44.4 ms vs
+> 39.6 ms). Current figures and the script that produces them are in the
+> README, "Input size and precision, measured".
+
 **`yolov8s` is faster than `yolov8n` here** — 18.6 ms vs 25.0 ms at 960×540 FP16.
 The nano model is too small to saturate the GPU. Upgrading the models was the
 right call; the problem was the slicing and TTA enabled alongside them.

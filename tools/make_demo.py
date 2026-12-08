@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
-import sys
 import time
 import warnings
 from pathlib import Path
@@ -343,7 +342,6 @@ def render_showcase(cm, cfg, video, seconds, data_dir=None):
             cm.draw_zones(disp, cfg.ZONES, snap.zone_counts or {},
                           disp.shape[1], disp.shape[0])
 
-        shown = dict(snap.__dict__) if hasattr(snap, "__dict__") else None
         if seg == 4 and alerts:
             snap.anomalies = alerts
         cm.draw_dashboard(disp, snap, gm, seg >= 1, "idle", pz, 1.0,
@@ -394,7 +392,6 @@ def main() -> int:
                     help="skip the closing frames showing the report and CSV")
     a = ap.parse_args()
 
-    import cv2
     import numpy as np
 
     tmp = ROOT / "DATA" / "_demo"

@@ -33,3 +33,6 @@ HANDOFF.md
 
 # the recorded test runs shown in the README are meant to be published
 !docs/testing/*.mp4
+
+# Runtime logs
+*.log

@@ -32,7 +32,6 @@ import csv
 import importlib.util
 import os
 import queue
-import sys
 import time
 import warnings
 from pathlib import Path
@@ -95,7 +94,6 @@ def main() -> int:
         return 2
 
     import cv2
-    import numpy as np
 
     data_dir = Path(a.labels).resolve().parent / "_accuracy_run"
     cm = load_module(data_dir)
@@ -129,7 +127,8 @@ def main() -> int:
 
     head = (_NoHeads() if a.no_heads else
             cm.HeadDetector(cfg.HEAD_MODEL, cfg.DEVICE, cfg.HEAD_CONF_BASE,
-                            cfg.HEAD_IOU, cfg.HEAD_PERSIST_FRAMES))
+                            cfg.HEAD_IOU, cfg.HEAD_PERSIST_FRAMES,
+                            predict_kw=cm.yolo_kw(cfg)))
 
     cap = cv2.VideoCapture(a.video)
     if not cap.isOpened():
