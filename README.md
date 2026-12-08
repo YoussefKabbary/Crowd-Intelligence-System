@@ -292,6 +292,31 @@ What changed:
   quarter and portrait video to a third of its height. They are now scaled so
   the long side is 960.
 
+### TensorRT (optional, NVIDIA GPUs)
+
+```
+pip install "tensorrt-cu13==10.16.1.11"      # tensorrt-cu12 for CUDA 12 builds of torch
+python tools/export_trt.py                    # ~4 min per model, once per machine
+```
+
+This builds FP16 engines with a dynamic input shape next to the `.pt` files.
+The app then picks them up on its own (`CROWD_MASTER_TRT=0` turns that off).
+An engine runs only on the GPU and TensorRT version it was built with, so
+each one is tried on a blank image at load and the `.pt` is used if it fails.
+TensorRT 11 builds FP16 only through `nvidia-modelopt`, so use 10.x.
+
+Same 400 frames, same machine state, PyTorch FP32 vs TensorRT FP16:
+
+| Clip | PyTorch | TensorRT |
+|---|---|---|
+| Glasgow, 640 px | 29.6 ms (p95 36.0) · 19.7 people | **19.1 ms** (p95 23.3) · 19.8 |
+| Shibuya, 640 px | 27.0 ms (p95 34.3) · 3.6 | **16.4 ms** (p95 19.9) · 3.6 |
+| raw_crowd_a, 640 px | 29.6 ms (p95 37.1) · 0.8 | **21.8 ms** (p95 31.0) · 0.8 |
+| Glasgow, crowd mode 960 px | 44.3 ms · 21.6 (adaptive size fell to 832) | **25.8 ms** · **22.4** (held 960) |
+
+Same detections, 26–39 % less time. With TensorRT, crowd mode is faster than
+PyTorch at 640 and finds more people.
+
 One idea measured and rejected: using the pose model alone for bodies too.
 It halves the GPU work, but found 29 % fewer people on Glasgow and 75 % fewer
 on Shibuya.

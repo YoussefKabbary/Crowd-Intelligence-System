@@ -6,6 +6,8 @@ __pycache__/
 # Model weights — downloaded by ultralytics on first run, not source
 *.pt
 *.onnx
+# TensorRT engines are built per GPU by tools/export_trt.py
+*.engine
 
 # Trained checkpoints. The CNN regressor is off by default and its checkpoint
 # is a per-deployment artifact, not something to ship.

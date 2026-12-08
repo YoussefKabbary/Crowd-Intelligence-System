@@ -62,11 +62,14 @@ def main():
     cfg = cm.Config()
     cfg.API_ENABLED = False
     kw = cm.yolo_kw(cfg) if hasattr(cm, "yolo_kw") else {}
-    body = cm.YOLO(cfg.BODY_MODEL).to(cfg.DEVICE)
-    try:
-        body.model.fuse()
-    except Exception:
-        pass
+    if hasattr(cm, "load_yolo"):
+        body = cm.load_yolo(cfg.BODY_MODEL, cfg.DEVICE)
+    else:
+        body = cm.YOLO(cfg.BODY_MODEL).to(cfg.DEVICE)
+        try:
+            body.model.fuse()
+        except Exception:
+            pass
     head_args = (cfg.HEAD_MODEL, cfg.DEVICE, cfg.HEAD_CONF_BASE,
                  cfg.HEAD_IOU, cfg.HEAD_PERSIST_FRAMES)
     head = cm.HeadDetector(*head_args, predict_kw=kw) if kw else cm.HeadDetector(*head_args)

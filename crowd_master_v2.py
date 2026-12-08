@@ -1218,6 +1218,39 @@ class PanZoomView:
         return img
 
 
+def load_yolo(path: str, device: str) -> "YOLO":
+    """Load a YOLO model from a .pt file or an exported TensorRT .engine.
+
+    A .pt model is moved to the device and its Conv+BN layers fused. An
+    engine is already compiled for one GPU (FP16, layers fused), and
+    ultralytics refuses .to() and fuse() on it, so it is loaded as is.
+
+    For a .pt path, an engine of the same name next to it (built by
+    tools/export_trt.py) is used instead when running on CUDA, unless
+    CROWD_MASTER_TRT=0. An engine only runs on the GPU and TensorRT version
+    it was built with, so it is tried on a blank image first and the .pt is
+    used if that fails.
+    """
+    engine = Path(path).with_suffix(".engine")
+    if (str(path).endswith(".pt") and engine.exists() and str(device).startswith("cuda")
+            and os.getenv("CROWD_MASTER_TRT", "1") != "0"):
+        try:
+            model = YOLO(str(engine), task="pose" if "pose" in engine.name else "detect")
+            model.predict(np.zeros((64, 64, 3), np.uint8), imgsz=64, verbose=False)
+            logger.info("%s: TensorRT engine %s", path, engine.name)
+            return model
+        except Exception as e:
+            logger.warning("%s: engine %s unusable (%s), using the .pt", path, engine.name, e)
+    model = YOLO(path)
+    if str(path).endswith(".pt"):
+        model.to(device)
+        try:
+            model.model.fuse()
+        except Exception:
+            pass
+    return model
+
+
 def yolo_kw(cfg, imgsz: Optional[int] = None) -> dict:
     """Arguments every YOLO call needs so it runs the way Config says.
 
@@ -1438,11 +1471,7 @@ class HeadDetector:
     def __init__(self, model_path: str, device: str,
                  conf: float = 0.18, iou: float = 0.30,
                  persist_frames: int = 6, predict_kw: Optional[dict] = None):
-        self.model          = YOLO(model_path).to(device)
-        try:
-            self.model.model.fuse()     # Conv+BN fusion, same as the body model
-        except Exception:
-            pass
+        self.model          = load_yolo(model_path, device)
         self.predict_kw     = dict(predict_kw or {})
         self.conf           = conf
         self.iou            = iou
@@ -2368,12 +2397,7 @@ class DetectionWorker(threading.Thread):
             return self.body_yolo          # degraded but functional
         try:
             t0 = time.perf_counter()
-            m = YOLO(self.cfg.BODY_MODEL)
-            m.to(self.cfg.DEVICE)
-            try:
-                m.model.fuse()
-            except Exception:
-                pass
+            m = load_yolo(self.cfg.BODY_MODEL, self.cfg.DEVICE)
             self._aux_yolo = m
             logger.info("Auxiliary detector loaded in %.1fs (slicing/TTA engaged)",
                         time.perf_counter() - t0)
@@ -4262,15 +4286,9 @@ def run(cfg: Config):
     cnn_model.eval()
 
     loader.step(f"Loading Body Detector ({cfg.BODY_MODEL})...")
-    body_yolo = YOLO(cfg.BODY_MODEL)
-    body_yolo.to(cfg.DEVICE)
+    body_yolo = load_yolo(cfg.BODY_MODEL, cfg.DEVICE)
     if cfg.USE_FP16:
         logger.info("Body YOLO: FP16 (quantize=16 on every call)")
-    try:
-        body_yolo.model.fuse()   # fuse Conv+BN layers for faster inference
-        logger.info("Body YOLO: layers fused")
-    except Exception:
-        pass
 
     loader.step(f"Loading Head Detector ({cfg.HEAD_MODEL})...")
     head_det = HeadDetector(cfg.HEAD_MODEL, cfg.DEVICE,
