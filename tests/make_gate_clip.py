@@ -14,9 +14,13 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import ultralytics
 
 ROOT   = Path(__file__).resolve().parents[1]
-ASSETS = ROOT / "venv/Lib/site-packages/ultralytics/assets"
+# The sample images ship inside the ultralytics package. This used to be the
+# Windows venv path (venv/Lib/site-packages/...), which broke on Linux, in CI,
+# and from any checkout whose venv lives elsewhere.
+ASSETS = Path(ultralytics.__file__).resolve().parent / "assets"
 
 
 def _background(w: int, h: int) -> np.ndarray:

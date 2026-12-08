@@ -46,6 +46,7 @@
 
 import cv2, csv, os, re, sys, time, logging, math, threading, pickle
 import warnings, random, queue, json, subprocess, shutil
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from datetime import datetime, timedelta
 from collections import defaultdict, deque
@@ -252,8 +253,12 @@ class Config:
     EVENTS_DIR  = str(_data_dir / "events")
 
     # ── Models ─────────────────────────────────────────────────
-    # yolov8s benchmarks FASTER than yolov8n on the RTX 3050 (18.6 vs 25.0 ms
-    # @960x540 FP16) — the nano model is too small to saturate the GPU.
+    # Measured at a real 960 px input (tools/bench_speed.py, glasgow, 500
+    # frames): yolov8s pair 44.4 ms / 22.5 people, yolov8n pair 39.6 ms / 21.3.
+    # s costs ~5 ms and finds ~5 % more. (The older note here, "s is faster
+    # than n", was measured at 640 px FP32 while labelled 960 FP16.)
+    # Using the pose model alone for bodies too halves the GPU work but found
+    # 29 % fewer people on glasgow and 75 % fewer on shibuya, so both stay.
     BODY_MODEL  = os.getenv("CROWD_MASTER_BODY_MODEL", "yolov8s.pt")
     HEAD_MODEL  = os.getenv("CROWD_MASTER_HEAD_MODEL", "yolov8s-pose.pt")
 
@@ -268,6 +273,9 @@ class Config:
     TRACKER     = os.getenv("CROWD_MASTER_TRACKER", "bytetrack.yaml")
 
     # ── Inference resolution ────────────────────────────────────
+    # INFER_W is the long side of the frame the detector works on; the short
+    # side follows the video's aspect ratio (see infer_size). INFER_H is the
+    # 16:9 value, kept for callers that still set it.
     INFER_W      = 960
     INFER_H      = 540
     DETECT_EVERY = 1         # ★ FIX: was 3 → faster detection per frame
@@ -438,8 +446,8 @@ class Config:
     USE_FP16 = (DEVICE == "cuda") and (os.getenv("CROWD_MASTER_FP16", "0") == "1")
 
     # ── Network input size ───────────────────────────────────
-    # Frames are resized to INFER_W x INFER_H (960x540) for drawing and
-    # tracking, then letterboxed to this size for the network. Before this
+    # Frames are resized so their long side is INFER_W (960x540 for 16:9,
+    # aspect kept) for tracking, then letterboxed to this size for the network. Before this
     # was passed, ultralytics silently used its default of 640.
     # Measured with tools/bench_speed.py (body+head, conf 0.25, 300 frames):
     #   glasgow  20 people/frame:  640 -> 19.7 found, 35.5 ms   960 -> 22.2, 44.0 ms
@@ -450,12 +458,18 @@ class Config:
     # CROWD_MASTER_IMGSZ=640 restores the old speed.
     IMGSZ = int(os.getenv("CROWD_MASTER_IMGSZ", "960"))
 
-    # ── Adaptive resolution ───────────────────────────────────
-    # If FPS drops below target, inference resolution is reduced.
-    # Set to 0 to disable adaptive scaling.
-    TARGET_FPS       = 25       # FPS below this triggers downscale
-    INFER_W_MIN      = 320      # minimum adaptive width
-    INFER_H_MIN      = 180      # minimum adaptive height
+    # ── Adaptive network size ─────────────────────────────────
+    # When detection cannot keep up with TARGET_FPS, the network input size
+    # steps down from IMGSZ (32 px at a time, never below IMGSZ_MIN) and climbs
+    # back when there is headroom. 0 disables it.
+    # This used to shrink the *frame* instead, while the network letterboxed it
+    # back up to its fixed input size: compute stayed the same and only detail
+    # was lost (measured: the frame fell to 320x180 and was upscaled to 960).
+    # It also judged speed by how often frames arrived, so a 15 fps camera was
+    # read as "too slow" and walked the size to the floor. It now judges the
+    # time detection itself takes.
+    TARGET_FPS       = int(os.getenv("CROWD_MASTER_TARGET_FPS", "25"))
+    IMGSZ_MIN        = 320
 
     # ── EMA smoothing alpha for track centers ─────────────────
     TRACK_EMA_ALPHA  = 0.70     # 0.7 = fast response, smooth motion
@@ -562,12 +576,10 @@ class Gate:
                      head_cx: Optional[int], head_cy: Optional[int],
                      fused_cx: Optional[int], fused_cy: Optional[int],
                      cross_dist: int = 55) -> Optional[str]:
+        # First available point, in order of trust: smoothed track centre,
+        # raw box centre, nearest head.
         cx, cy = None, None
-        for (ax, ay, lbl) in [
-            (fused_cx, fused_cy, "fused"),
-            (body_cx,  body_cy,  "body"),
-            (head_cx,  head_cy,  "head"),
-        ]:
+        for (ax, ay) in ((fused_cx, fused_cy), (body_cx, body_cy), (head_cx, head_cy)):
             if ax is not None and ay is not None:
                 cx, cy = ax, ay
                 break
@@ -1199,13 +1211,30 @@ class PanZoomView:
         return img
 
 
-def yolo_kw(cfg) -> dict:
+def yolo_kw(cfg, imgsz: Optional[int] = None) -> dict:
     """Arguments every YOLO call needs so it runs the way Config says.
 
     ultralytics 8.4 replaced `half` with `quantize` (16 = FP16, None = FP32)
     and warns on every call that still passes `half`, so it is not used.
+    imgsz overrides cfg.IMGSZ (the adaptive size) and is rounded up to the
+    network stride of 32, which ultralytics would otherwise do with a warning.
     """
-    return {"quantize": 16 if cfg.USE_FP16 else None, "imgsz": int(cfg.IMGSZ)}
+    size = int(cfg.IMGSZ if imgsz is None else imgsz)
+    size = max(32, -(-size // 32) * 32)
+    return {"quantize": 16 if cfg.USE_FP16 else None, "imgsz": size}
+
+
+def infer_size(frame_w: int, frame_h: int, long_side: int) -> Tuple[int, int]:
+    """Size the detector works at: the frame scaled so its long side is
+    long_side, aspect ratio kept, both sides even.
+
+    Frames used to be resized to a fixed 960x540 whatever their shape, which
+    squashed a 4:3 picture by a quarter and a portrait phone video to a third
+    of its height, so the network saw distorted people.
+    """
+    s = long_side / max(frame_w, frame_h, 1)
+    return (max(2, int(round(frame_w * s / 2)) * 2),
+            max(2, int(round(frame_h * s / 2)) * 2))
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1310,6 +1339,12 @@ class DensityEstimator:
     def estimate(self, gray: np.ndarray, yolo_count: int) -> int:
         # ★ FIX: old formula gave 173 with only 7 people (supermarket shelves).
         # New: cap rough estimate at yolo_count*2, only blend for truly dense crowds.
+        # Below that the estimate is never used, so the edge pass (~1 ms a
+        # frame) is skipped and the history restarts, so a later dense spell is
+        # not smoothed with numbers from an earlier one.
+        if yolo_count < self.crowd_thr * 2:
+            self._history.clear()
+            return yolo_count
         edges  = cv2.Canny(gray, 60, 180)
         ratio  = float(edges.sum()) / (gray.size * 255)
         h, w   = gray.shape
@@ -1409,12 +1444,14 @@ class HeadDetector:
         self._MATCH_DIST   = 50
         self._MIN_CONF_GHOST = 0.15
 
-    def detect(self, frame_bgr: np.ndarray,
-               use_tta: bool = False) -> Tuple[List[Tuple[int,int]], int]:
-        raw = self._detect_raw(frame_bgr)
+    def detect(self, frame_bgr: np.ndarray, use_tta: bool = False,
+               imgsz: Optional[int] = None) -> Tuple[List[Tuple[int,int]], int]:
+        """Head centres for this frame. imgsz overrides the network input size
+        given at construction (the detection worker adapts it to load)."""
+        raw = self._detect_raw(frame_bgr, imgsz)
         if use_tta:
             w   = frame_bgr.shape[1]
-            raw2= self._detect_raw(cv2.flip(frame_bgr, 1))
+            raw2= self._detect_raw(cv2.flip(frame_bgr, 1), imgsz)
             raw2= [(w - x, y, c) for (x, y, c) in raw2]
             raw = self._dedup_with_conf(raw + raw2)
 
@@ -1461,9 +1498,12 @@ class HeadDetector:
         centers = [t.center() for t in self._tracks]
         return centers, len(centers)
 
-    def _detect_raw(self, frame: np.ndarray) -> List[Tuple[int,int,float]]:
-        res = self.model(frame, conf=self.conf, iou=self.iou, verbose=False,
-                         **self.predict_kw)
+    def _detect_raw(self, frame: np.ndarray,
+                    imgsz: Optional[int] = None) -> List[Tuple[int,int,float]]:
+        kw = dict(self.predict_kw)
+        if imgsz is not None:
+            kw["imgsz"] = imgsz
+        res = self.model(frame, conf=self.conf, iou=self.iou, verbose=False, **kw)
         out: List[Tuple[int,int,float]] = []
         if res[0].keypoints is None or res[0].keypoints.xy is None:
             return out
@@ -1995,296 +2035,322 @@ class DetectionWorker(threading.Thread):
         # Center tracker for smooth, center-based tracking
         self.center_tracker = CenterTracker(
             alpha=cfg.TRACK_EMA_ALPHA, max_age=30)
-        # Adaptive resolution tracking
-        self._fps_window = deque(maxlen=20)
+        # Adaptive network size: judged on the time of frames where only the
+        # plain tracked pass ran (slicing / TTA would drag the figure down and
+        # shrink the image exactly when the scene is dense — CM-26).
+        self._imgsz = int(cfg.IMGSZ)
+        self._plain_ms = deque(maxlen=8)
         self._last_had_extras = False
-        self._last_fps_check = time.time()
-        self._cur_w = cfg.INFER_W
-        self._cur_h = cfg.INFER_H
+        self._cur_w, self._cur_h = cfg.INFER_W, cfg.INFER_H
+        # The pose (head) model runs on its own thread while the body model
+        # tracks on this one: the two networks are independent, and their
+        # CPU-side pre/post-processing overlaps the other's GPU work. Measured
+        # with tools/profile_worker.py-style runs, 300 frames, RTX 3050:
+        # glasgow 47.6-50.8 -> 41.7-43.0 ms, p95 59-70 -> 46-48 ms; same boxes.
+        # One worker only: the head tracker's state is not thread-safe, and
+        # every call is awaited before the next frame starts.
+        self._head_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="HeadDetector")
 
     def run(self):
         self._warm_up()
-        while not self._stop.is_set():
-            try:
-                frame_id, frame = self.detect_queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
+        try:
+            while not self._stop.is_set():
+                try:
+                    frame_id, frame = self.detect_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                self._process(frame_id, frame)
+        finally:
+            self._head_pool.shutdown(wait=False)
 
-            t0 = time.perf_counter()
-            orig_h, orig_w = frame.shape[:2]
+    def _adapt_imgsz(self) -> None:
+        """Step the network input size toward what keeps up with TARGET_FPS.
 
-            # ── Adaptive resolution based on real FPS ────────
-            # If FPS is below target, shrink inference size.
-            # ★ FIX: this used to react to the wall-clock rate of the whole loop,
-            # including the optional slicing and TTA passes. Slicing costs
-            # 83-131 ms, so engaging it dragged the measured FPS under target and
-            # the resolution collapsed from 960x540 towards the 320x180 floor —
-            # shrinking the image precisely when the scene was dense enough to
-            # need the detail, and dropping gate crossings as a result.
-            # Only frames where the plain tracked pass ran alone are used to
-            # judge the frame rate, and the step-down is gentler than the
-            # step-up is (fast to recover, slow to degrade).
-            now_t = time.perf_counter()
-            if not self._last_had_extras:
-                self._fps_window.append(now_t)
-                if len(self._fps_window) >= 8:
-                    real_fps = (len(self._fps_window) - 1) / max(
-                        self._fps_window[-1] - self._fps_window[0], 1e-6)
-                    if real_fps < self.cfg.TARGET_FPS * 0.8:
-                        self._cur_w = max(self.cfg.INFER_W_MIN,
-                                          self._cur_w - 32)
-                        self._cur_h = max(self.cfg.INFER_H_MIN,
-                                          self._cur_h - 18)
-                    elif real_fps > self.cfg.TARGET_FPS * 1.1:
-                        self._cur_w = min(self.cfg.INFER_W,
-                                          self._cur_w + 32)
-                        self._cur_h = min(self.cfg.INFER_H,
-                                          self._cur_h + 18)
+        Down 32 px when plain frames run under 80 % of the target rate, up 64 px
+        when there is 10 % headroom (quick to recover, slow to degrade). The
+        window restarts after each change so the new size is judged on its own
+        frames rather than on the ones that triggered the change.
+        """
+        target = self.cfg.TARGET_FPS
+        if target <= 0 or len(self._plain_ms) < self._plain_ms.maxlen:
+            return
+        rate = 1000.0 / max(float(np.mean(self._plain_ms)), 1e-3)
+        new = self._imgsz
+        if rate < target * 0.8:
+            new = max(int(self.cfg.IMGSZ_MIN), self._imgsz - 32)
+        elif rate > target * 1.1:
+            new = min(int(self.cfg.IMGSZ), self._imgsz + 64)
+        if new != self._imgsz:
+            logger.debug("Network input %d -> %d px (%.1f fps plain)",
+                         self._imgsz, new, rate)
+            self._imgsz = new
+            self._plain_ms.clear()
 
-            small  = cv2.resize(frame, (self._cur_w, self._cur_h))
-            gray   = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            sx     = orig_w / self._cur_w
-            sy     = orig_h / self._cur_h
+    def _process(self, frame_id, frame) -> None:
+        """Run the whole detection pipeline on one frame and publish it."""
+        t0 = time.perf_counter()
+        orig_h, orig_w = frame.shape[:2]
 
-            # ── Skip detection if toggled off (O key) ────────
-            if not self.detection_enabled:
-                # Still update center tracker with no new data
-                self.center_tracker.update(np.zeros((0,4)), None)
-                time.sleep(0.02)
-                continue
+        # ── Adaptive network size ────────────────────────
+        # ★ FIX (CM-26, then again here): see Config.TARGET_FPS. The frame
+        # keeps one size, so ByteTrack's coordinates never change scale
+        # between frames; only the network input size adapts.
+        self._adapt_imgsz()
+        kw = yolo_kw(self.cfg, self._imgsz)
 
-            # ★ Drive adaptive confidence from the TRACKED body count, not the
-            # fused total. Feeding it the fused count coupled the extra
-            # recall passes back into the primary detector: slicing inflated the
-            # count, which lowered the confidence threshold, which changed what
-            # the tracked pass found on the next frame. That made gate results
-            # depend on whether slicing happened to be engaged.
-            prev_count = self._prev_body[-1] if self._prev_body else 0
-            conf = self.adapt_conf.update(prev_count, orig_w * orig_h)
+        self._cur_w, self._cur_h = infer_size(orig_w, orig_h, self.cfg.INFER_W)
+        small  = cv2.resize(frame, (self._cur_w, self._cur_h))
+        gray   = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        sx     = orig_w / self._cur_w
+        sy     = orig_h / self._cur_h
 
-            # ── BODY DETECTION ───────────────────────────────
-            # ★ FIX: the tracked pass ALWAYS runs and is always the source of
-            # track IDs. Slicing and TTA used to *replace* it, which returned
-            # body_ids=None and silently destroyed gate counting, box EMA and the
-            # centre tracker. They are now extra recall layered on top: their
-            # boxes are merged in, and any box that does not correspond to a
-            # tracked person is carried as an untracked extra (id -1).
-            res = self.body_yolo.track(
-                small, classes=[0], persist=True, verbose=False,
-                tracker=self.cfg.TRACKER,
-                conf=conf, iou=self.cfg.BODY_IOU, **yolo_kw(self.cfg))
-            bi = np.zeros((0, 4), dtype=np.float32); bc = None; body_ids = None
-            if res[0].boxes is not None and len(res[0].boxes) > 0:
-                bi = res[0].boxes.xyxy.cpu().numpy()
-                bc = res[0].boxes.conf.cpu().numpy()
-                if res[0].boxes.id is not None:
-                    body_ids = res[0].boxes.id.cpu().numpy().astype(int)
+        # ── Skip detection if toggled off (O key) ────────
+        if not self.detection_enabled:
+            # Still update center tracker with no new data
+            self.center_tracker.update(np.zeros((0,4)), None)
+            time.sleep(0.02)
+            return
 
-            body_count = len(bi)
-            self._prev_body.append(body_count)   # before extras are merged in
+        # ★ Drive adaptive confidence from the TRACKED body count, not the
+        # fused total. Feeding it the fused count coupled the extra
+        # recall passes back into the primary detector: slicing inflated the
+        # count, which lowered the confidence threshold, which changed what
+        # the tracked pass found on the next frame. That made gate results
+        # depend on whether slicing happened to be engaged.
+        prev_count = self._prev_body[-1] if self._prev_body else 0
+        conf = self.adapt_conf.update(prev_count, orig_w * orig_h)
 
-            # ── EXTRA RECALL PASSES (slicing / TTA) ──────────
-            # Slicing is expensive (83-131 ms for a 2x2), so it only engages once
-            # the scene is actually dense enough to need it.
-            extra_boxes: List[np.ndarray] = []
-            extra_confs: List[np.ndarray] = []
+        # ── BODY DETECTION ───────────────────────────────
+        # ★ FIX: the tracked pass ALWAYS runs and is always the source of
+        # track IDs. Slicing and TTA used to *replace* it, which returned
+        # body_ids=None and silently destroyed gate counting, box EMA and the
+        # centre tracker. They are now extra recall layered on top: their
+        # boxes are merged in, and any box that does not correspond to a
+        # tracked person is carried as an untracked extra (id -1).
+        # The head (pose) pass starts first, on its own thread, and is
+        # collected below, after the body pass and any extra recall passes.
+        head_job = self._head_pool.submit(
+            self.head_det.detect, small, False, self._imgsz)
+        res = self.body_yolo.track(
+            small, classes=[0], persist=True, verbose=False,
+            tracker=self.cfg.TRACKER,
+            conf=conf, iou=self.cfg.BODY_IOU, **kw)
+        bi = np.zeros((0, 4), dtype=np.float32); bc = None; body_ids = None
+        if res[0].boxes is not None and len(res[0].boxes) > 0:
+            bi = res[0].boxes.xyxy.cpu().numpy()
+            bc = res[0].boxes.conf.cpu().numpy()
+            if res[0].boxes.id is not None:
+                body_ids = res[0].boxes.id.cpu().numpy().astype(int)
 
-            want_slice = (self.cfg.USE_SLICED
-                          and body_count >= self.cfg.DENSE_FALLBACK_THR)
-            if want_slice:
-                sb, sc_ = self.slicer.detect(
-                    self.aux_yolo, small,
-                    conf, self.cfg.BODY_IOU, self.cfg.DEVICE,
-                    half=self.cfg.USE_FP16)
-                if len(sb):
-                    extra_boxes.append(sb)
-                    extra_confs.append(sc_ if sc_ is not None
-                                       else np.full(len(sb), conf, np.float32))
+        body_count = len(bi)
+        self._prev_body.append(body_count)   # before extras are merged in
 
-            if self.use_tta:
-                fr2 = cv2.flip(small, 1)
-                r2  = self.aux_yolo(fr2, classes=[0], conf=conf,
-                                    iou=self.cfg.BODY_IOU, verbose=False,
-                                    **yolo_kw(self.cfg))
-                if r2[0].boxes is not None and len(r2[0].boxes) > 0:
-                    src = r2[0].boxes.xyxy.cpu().numpy()
-                    # ★ FIX: the old un-mirror overwrote fb[:,0] and then read it
-                    # back to compute fb[:,2], producing boxes with x1 > x2. It
-                    # also used the fixed cfg.INFER_W instead of the adaptive
-                    # width, so coordinates drifted whenever the resolution
-                    # scaled down. Both sides are now derived from the original.
-                    fb = src.copy()
-                    fb[:, 0] = self._cur_w - src[:, 2]
-                    fb[:, 2] = self._cur_w - src[:, 0]
-                    extra_boxes.append(fb)
-                    extra_confs.append(r2[0].boxes.conf.cpu().numpy())
+        # ── EXTRA RECALL PASSES (slicing / TTA) ──────────
+        # Slicing is expensive (83-131 ms for a 2x2), so it only engages once
+        # the scene is actually dense enough to need it.
+        extra_boxes: List[np.ndarray] = []
+        extra_confs: List[np.ndarray] = []
 
-            self._last_had_extras = bool(extra_boxes)
-            if extra_boxes:
-                eb = np.vstack(extra_boxes).astype(np.float32)
-                ec = np.concatenate(extra_confs).astype(np.float32)
-                # Keep only extras that do not already correspond to a tracked box.
-                if body_count > 0:
-                    novel = ~self._overlaps_any(eb, bi, self.cfg.BODY_IOU)
-                    eb, ec = eb[novel], ec[novel]
-                if len(eb):
-                    keep = SlicedInference._nms(eb, ec, self.cfg.BODY_IOU)
-                    eb, ec = eb[keep], ec[keep]
-                if len(eb):
-                    bi = np.vstack([bi, eb]).astype(np.float32)
-                    bc = np.concatenate(
-                        [bc if bc is not None else np.zeros(0, np.float32), ec])
-                    if body_ids is not None:
-                        # untracked extras get id -1 so downstream code can tell
-                        # them apart and never feeds them to the gate counter
-                        body_ids = np.concatenate(
-                            [body_ids, np.full(len(eb), -1, dtype=int)])
-                    body_count = len(bi)
+        want_slice = (self.cfg.USE_SLICED
+                      and body_count >= self.cfg.DENSE_FALLBACK_THR)
+        if want_slice:
+            sb, sc_ = self.slicer.detect(
+                self.aux_yolo, small,
+                conf, self.cfg.BODY_IOU, self.cfg.DEVICE,
+                half=self.cfg.USE_FP16)
+            if len(sb):
+                extra_boxes.append(sb)
+                extra_confs.append(sc_ if sc_ is not None
+                                   else np.full(len(sb), conf, np.float32))
 
-            # ── Scale to original coords ──────────────────────
-            bo = bi.copy()
-            if len(bo) > 0:
-                bo[:, 0] *= sx; bo[:, 2] *= sx
-                bo[:, 1] *= sy; bo[:, 3] *= sy
+        if self.use_tta:
+            fr2 = cv2.flip(small, 1)
+            r2  = self.aux_yolo(fr2, classes=[0], conf=conf,
+                                iou=self.cfg.BODY_IOU, verbose=False,
+                                **kw)
+            if r2[0].boxes is not None and len(r2[0].boxes) > 0:
+                src = r2[0].boxes.xyxy.cpu().numpy()
+                # ★ FIX: the old un-mirror overwrote fb[:,0] and then read it
+                # back to compute fb[:,2], producing boxes with x1 > x2. It
+                # also used the fixed cfg.INFER_W instead of the adaptive
+                # width, so coordinates drifted whenever the resolution
+                # scaled down. Both sides are now derived from the original.
+                fb = src.copy()
+                fb[:, 0] = self._cur_w - src[:, 2]
+                fb[:, 2] = self._cur_w - src[:, 0]
+                extra_boxes.append(fb)
+                extra_confs.append(r2[0].boxes.conf.cpu().numpy())
 
-            # (The old "re-run with tracker if gates exist" fallback is gone —
-            #  the tracked pass above is now unconditional, so there is nothing
-            #  left to recover from.)
+        self._last_had_extras = bool(extra_boxes)
+        if extra_boxes:
+            eb = np.vstack(extra_boxes).astype(np.float32)
+            ec = np.concatenate(extra_confs).astype(np.float32)
+            # Keep only extras that do not already correspond to a tracked box.
+            if body_count > 0:
+                novel = ~self._overlaps_any(eb, bi, self.cfg.BODY_IOU)
+                eb, ec = eb[novel], ec[novel]
+            if len(eb):
+                keep = SlicedInference._nms(eb, ec, self.cfg.BODY_IOU)
+                eb, ec = eb[keep], ec[keep]
+            if len(eb):
+                bi = np.vstack([bi, eb]).astype(np.float32)
+                bc = np.concatenate(
+                    [bc if bc is not None else np.zeros(0, np.float32), ec])
+                if body_ids is not None:
+                    # untracked extras get id -1 so downstream code can tell
+                    # them apart and never feeds them to the gate counter
+                    body_ids = np.concatenate(
+                        [body_ids, np.full(len(eb), -1, dtype=int)])
+                body_count = len(bi)
 
-            # ── BOX EMA SMOOTHING ─────────────────────────────
-            if body_ids is not None and len(bo) > 0:
-                smoothed_bo = bo.copy().astype(np.float32)
-                alpha = self._BOX_ALPHA
-                for i, tid in enumerate(body_ids):
-                    tid = int(tid)
-                    if tid < 0:
-                        continue        # untracked extra — nothing to smooth against
-                    if tid in self._box_ema:
-                        smoothed_bo[i] = (alpha * bo[i] +
-                                          (1.0 - alpha) * self._box_ema[tid])
-                    self._box_ema[tid] = smoothed_bo[i]
-                active_ids = {int(t) for t in body_ids.tolist() if int(t) >= 0}
-                for k in list(self._box_ema.keys()):
-                    if k not in active_ids:
-                        del self._box_ema[k]
-                bo = smoothed_bo.astype(bo.dtype)
+        # ── Scale to original coords ──────────────────────
+        bo = bi.copy()
+        if len(bo) > 0:
+            bo[:, 0] *= sx; bo[:, 2] *= sx
+            bo[:, 1] *= sy; bo[:, 3] *= sy
 
-            # ── HEAD DETECTION — every frame (★ FIX: removed % 2 skip) ──
-            self._head_tick += 1
-            hc_i, hcnt = self.head_det.detect(small, use_tta=False)
-            hc_o = [(int(x*sx), int(y*sy)) for (x, y) in hc_i]
-            self._head_cache = (hc_o, hcnt)
+        # (The old "re-run with tracker if gates exist" fallback is gone —
+        #  the tracked pass above is now unconditional, so there is nothing
+        #  left to recover from.)
 
-            # ── GATE CROSSING ─────────────────────────────────
-            # Update center tracker — this is the source of truth
-            # for smooth, center-based positions (no box trailing).
-            # Untracked extras (id -1) are excluded: they have no identity, so
-            # they cannot be followed across a gate line.
-            if body_ids is not None and len(bo) > 0:
-                tracked = body_ids >= 0
-                bo_t, ids_t = bo[tracked], body_ids[tracked]
-            else:
-                bo_t, ids_t = bo, body_ids
-            smooth_centers = self.center_tracker.update(bo_t, ids_t)
+        # ── BOX EMA SMOOTHING ─────────────────────────────
+        if body_ids is not None and len(bo) > 0:
+            smoothed_bo = bo.copy().astype(np.float32)
+            alpha = self._BOX_ALPHA
+            for i, tid in enumerate(body_ids):
+                tid = int(tid)
+                if tid < 0:
+                    continue        # untracked extra — nothing to smooth against
+                if tid in self._box_ema:
+                    smoothed_bo[i] = (alpha * bo[i] +
+                                      (1.0 - alpha) * self._box_ema[tid])
+                self._box_ema[tid] = smoothed_bo[i]
+            active_ids = {int(t) for t in body_ids.tolist() if int(t) >= 0}
+            for k in list(self._box_ema.keys()):
+                if k not in active_ids:
+                    del self._box_ema[k]
+            bo = smoothed_bo.astype(bo.dtype)
 
-            fused_map: Dict[int, Tuple[int,int]] = {}
-            if ids_t is not None and len(bo_t) > 0:
-                for _i, _tid in enumerate(ids_t):
-                    # Use smoothed center if available, else fall back to box center
-                    _tid_int = int(_tid)
-                    sc = smooth_centers.get(_tid_int)
-                    if sc:
-                        fused_map[_tid_int] = sc
-                    else:
-                        fused_map[_tid_int] = (
-                            int((bo_t[_i][0]+bo_t[_i][2])/2),
-                            int((bo_t[_i][1]+bo_t[_i][3])/2)
-                        )
+        # ── HEAD DETECTION — every frame (★ FIX: removed % 2 skip) ──
+        # Started on the head thread before the body pass; collected here.
+        self._head_tick += 1
+        hc_i, hcnt = head_job.result()
+        hc_o = [(int(x*sx), int(y*sy)) for (x, y) in hc_i]
+        self._head_cache = (hc_o, hcnt)
 
-            # Update head offsets in center tracker for prediction
-            if ids_t is not None and len(hc_o) > 0:
-                for _i, _tid in enumerate(ids_t):
-                    sc = smooth_centers.get(int(_tid))
-                    if sc:
-                        # Find nearest head to this body center
-                        best_d = 60; best_h = None
-                        for (hx, hy) in hc_o:
-                            d = math.hypot(hx - sc[0], hy - sc[1])
-                            if d < best_d:
-                                best_d = d; best_h = (hx, hy)
-                        if best_h:
-                            self.center_tracker.update_head_offset(
-                                int(_tid), best_h[0], best_h[1])
-            self.gate_mgr.update_tracking(
-                bo_t, ids_t,
-                head_centers=list(hc_o),
-                fused_centers=fused_map,
-            )
+        # ── GATE CROSSING ─────────────────────────────────
+        # Update center tracker — this is the source of truth
+        # for smooth, center-based positions (no box trailing).
+        # Untracked extras (id -1) are excluded: they have no identity, so
+        # they cannot be followed across a gate line.
+        if body_ids is not None and len(bo) > 0:
+            tracked = body_ids >= 0
+            bo_t, ids_t = bo[tracked], body_ids[tracked]
+        else:
+            bo_t, ids_t = bo, body_ids
+        smooth_centers = self.center_tracker.update(bo_t, ids_t)
 
-            # ── FUSION ───────────────────────────────────────
-            final, orphans, fconf = self.fusion.fuse(
-                bo, bc, hc_o, hcnt, body_count)
+        fused_map: Dict[int, Tuple[int,int]] = {}
+        if ids_t is not None and len(bo_t) > 0:
+            for _i, _tid in enumerate(ids_t):
+                # Use smoothed center if available, else fall back to box center
+                _tid_int = int(_tid)
+                sc = smooth_centers.get(_tid_int)
+                if sc:
+                    fused_map[_tid_int] = sc
+                else:
+                    fused_map[_tid_int] = (
+                        int((bo_t[_i][0]+bo_t[_i][2])/2),
+                        int((bo_t[_i][1]+bo_t[_i][3])/2)
+                    )
 
-            # ── DENSITY FALLBACK ─────────────────────────────
-            dens = self.density_est.estimate(gray, final)
+        # Update head offsets in center tracker for prediction
+        if ids_t is not None and len(hc_o) > 0:
+            for _i, _tid in enumerate(ids_t):
+                sc = smooth_centers.get(int(_tid))
+                if sc:
+                    # Find nearest head to this body center
+                    best_d = 60; best_h = None
+                    for (hx, hy) in hc_o:
+                        d = math.hypot(hx - sc[0], hy - sc[1])
+                        if d < best_d:
+                            best_d = d; best_h = (hx, hy)
+                    if best_h:
+                        self.center_tracker.update_head_offset(
+                            int(_tid), best_h[0], best_h[1])
+        self.gate_mgr.update_tracking(
+            bo_t, ids_t,
+            head_centers=list(hc_o),
+            fused_centers=fused_map,
+        )
 
-            # ── TEMPORAL SMOOTHING ────────────────────────────
-            self._smooth.append(final)
-            smoothed = int(round(np.mean(self._smooth)))
+        # ── FUSION ───────────────────────────────────────
+        final, orphans, fconf = self.fusion.fuse(
+            bo, bc, hc_o, hcnt, body_count)
 
-            # ══════════════════════════════════════════════════
-            #  ★ FIX: CNN inference BEFORE accurate_count
-            #    Previously cnn_c was defined AFTER the block
-            #    that used it → NameError → thread crash → all 0
-            # ══════════════════════════════════════════════════
-            cnn_c = self.learner.inference(small)
+        # ── DENSITY FALLBACK ─────────────────────────────
+        dens = self.density_est.estimate(gray, final)
 
-            # ── ACCURATE COUNT — 4-signal fusion ─────────────
-            # ★ FIX: density weight cut from 10-14% → 3% to stop
-            #        inflated ACCURATE counts (e.g. 24 with only 7 bodies).
-            if fconf >= 0.45:
-                _wb, _wh, _wd, _wc = 0.55, 0.35, 0.03, 0.07
-            elif fconf >= 0.30:
-                _wb, _wh, _wd, _wc = 0.48, 0.44, 0.03, 0.05
-            else:
-                _wb, _wh, _wd, _wc = 0.40, 0.53, 0.03, 0.04
-            acc_raw = (_wb * body_count + _wh * hcnt +
-                       _wd * dens       + _wc * cnn_c)
-            accurate = max(int(round(acc_raw)), max(body_count, hcnt))
+        # ── TEMPORAL SMOOTHING ────────────────────────────
+        self._smooth.append(final)
+        smoothed = int(round(np.mean(self._smooth)))
 
-            # ── ONLINE LEARNING ───────────────────────────────
-            if time.time() - self._last_online >= self.cfg.ONLINE_EVERY_SEC:
-                avg_c = float(np.mean(bc)) if bc is not None and len(bc) else fconf
-                self.learner.push_frame(small, smoothed, avg_c)
-                self._last_online = time.time()
+        # ══════════════════════════════════════════════════
+        #  ★ FIX: CNN inference BEFORE accurate_count
+        #    Previously cnn_c was defined AFTER the block
+        #    that used it → NameError → thread crash → all 0
+        # ══════════════════════════════════════════════════
+        cnn_c = self.learner.inference(small)
 
-            infer_ms = (time.perf_counter() - t0) * 1000
-            self._infer_times.append(infer_ms)
+        # ── ACCURATE COUNT — 4-signal fusion ─────────────
+        # ★ FIX: density weight cut from 10-14% → 3% to stop
+        #        inflated ACCURATE counts (e.g. 24 with only 7 bodies).
+        if fconf >= 0.45:
+            _wb, _wh, _wd, _wc = 0.55, 0.35, 0.03, 0.07
+        elif fconf >= 0.30:
+            _wb, _wh, _wd, _wc = 0.48, 0.44, 0.03, 0.05
+        else:
+            _wb, _wh, _wd, _wc = 0.40, 0.53, 0.03, 0.04
+        acc_raw = (_wb * body_count + _wh * hcnt +
+                   _wd * dens       + _wc * cnn_c)
+        accurate = max(int(round(acc_raw)), max(body_count, hcnt))
 
-            self.result.update(
-                frame_id       = frame_id,
-                body_boxes     = bo,
-                body_ids       = body_ids,
-                body_confs     = bc,
-                body_count     = body_count,
-                head_centers   = hc_o,
-                head_count     = hcnt,
-                orphan_heads   = orphans,
-                raw_fused      = final,
-                final_count    = smoothed,
-                accurate_count = accurate,
-                density_est    = dens,
-                avg_conf       = fconf,
-                adaptive_conf  = conf,
-                cnn_count      = cnn_c,
-                online_loss    = self.learner.last_loss,
-                online_updates = self.learner.updates,
-                inference_ms   = infer_ms,
-                # Real frame for the anomaly / drift detectors. Fixed 320x180 so
-                # optical flow cost stays constant as the adaptive resolution
-                # moves, and copied so analytics never reads a buffer we reuse.
-                scene_gray     = cv2.resize(gray, (320, 180)).copy(),
-            )
+        # ── ONLINE LEARNING ───────────────────────────────
+        if time.time() - self._last_online >= self.cfg.ONLINE_EVERY_SEC:
+            avg_c = float(np.mean(bc)) if bc is not None and len(bc) else fconf
+            self.learner.push_frame(small, smoothed, avg_c)
+            self._last_online = time.time()
+
+        infer_ms = (time.perf_counter() - t0) * 1000
+        self._infer_times.append(infer_ms)
+        if not self._last_had_extras:
+            self._plain_ms.append(infer_ms)
+
+        self.result.update(
+            frame_id       = frame_id,
+            body_boxes     = bo,
+            body_ids       = body_ids,
+            body_confs     = bc,
+            body_count     = body_count,
+            head_centers   = hc_o,
+            head_count     = hcnt,
+            orphan_heads   = orphans,
+            raw_fused      = final,
+            final_count    = smoothed,
+            accurate_count = accurate,
+            density_est    = dens,
+            avg_conf       = fconf,
+            adaptive_conf  = conf,
+            cnn_count      = cnn_c,
+            online_loss    = self.learner.last_loss,
+            online_updates = self.learner.updates,
+            inference_ms   = infer_ms,
+            # Real frame for the anomaly / drift detectors. Fixed 320x180 so
+            # optical flow cost stays constant as the adaptive resolution
+            # moves, and copied so analytics never reads a buffer we reuse.
+            scene_gray     = cv2.resize(gray, (320, 180)).copy(),
+        )
 
     @property
     def aux_yolo(self):
@@ -2316,27 +2382,30 @@ class DetectionWorker(threading.Thread):
 
         Warming up from the main thread only got the first live inference from
         10.4 s down to 4.1 s — some of the setup is per-thread, so the rest has
-        to be paid here, on the thread that actually runs detection.
+        to be paid on the threads that actually run detection: this one for the
+        body model, the head thread for the pose model (both at once).
         """
         if self.warmup_frame is None:
             return
         try:
             t0 = time.perf_counter()
-            w = cv2.resize(self.warmup_frame, (self._cur_w, self._cur_h))
-            for _ in range(1):
-                # ★ FIX: was persist=False. ultralytics binds `persist` once, on
-                # the FIRST track() call of a model, into an on_predict_start
-                # callback that runs before every later call — the persist=True
-                # passed per frame afterwards is ignored. Warming up with False
-                # rebuilt the tracker on every live frame, so ids were handed
-                # out 1..N afresh each frame and one id hopped between people.
-                # Gate counts, box smoothing and the centre tracker key on them.
-                self.body_yolo.track(
-                    w, classes=[0], persist=True, verbose=False,
-                    tracker=self.cfg.TRACKER,
-                    conf=self.cfg.BODY_CONF_BASE, iou=self.cfg.BODY_IOU,
-                    **yolo_kw(self.cfg))
-                self.head_det.detect(w, use_tta=False)
+            fh, fw = self.warmup_frame.shape[:2]
+            w = cv2.resize(self.warmup_frame, infer_size(fw, fh, self.cfg.INFER_W))
+            head_job = self._head_pool.submit(
+                self.head_det.detect, w, False, self._imgsz)
+            # ★ FIX: was persist=False. ultralytics binds `persist` once, on
+            # the FIRST track() call of a model, into an on_predict_start
+            # callback that runs before every later call — the persist=True
+            # passed per frame afterwards is ignored. Warming up with False
+            # rebuilt the tracker on every live frame, so ids were handed
+            # out 1..N afresh each frame and one id hopped between people.
+            # Gate counts, box smoothing and the centre tracker key on them.
+            self.body_yolo.track(
+                w, classes=[0], persist=True, verbose=False,
+                tracker=self.cfg.TRACKER,
+                conf=self.cfg.BODY_CONF_BASE, iou=self.cfg.BODY_IOU,
+                **yolo_kw(self.cfg, self._imgsz))
+            head_job.result()
             self.head_det._tracks.clear()
             self.center_tracker = CenterTracker(
                 alpha=self.cfg.TRACK_EMA_ALPHA, max_age=30)
@@ -4249,7 +4318,7 @@ def run(cfg: Config):
             _ok, _wf = _probe.read()
             _probe.release()
             if _ok and _wf is not None:
-                _warm = cv2.resize(_wf, (cfg.INFER_W, cfg.INFER_H))
+                _warm = _wf          # the worker sizes it the way it sizes live frames
         if _warm is None:
             _warm = np.random.randint(0, 255, (cfg.INFER_H, cfg.INFER_W, 3),
                                       dtype=np.uint8)
@@ -4427,10 +4496,10 @@ def run(cfg: Config):
                        snap.crowd_thr, cfg)
 
         if show_heads:
-            _sc = lambda pts: [(int(x * vs), int(y * vs)) for (x, y) in pts]
             draw_heads(display,
-                       _sc(snap.head_centers or []),
-                       _sc(snap.orphan_heads or []), cfg)
+                       [(int(x * vs), int(y * vs)) for (x, y) in snap.head_centers or []],
+                       [(int(x * vs), int(y * vs)) for (x, y) in snap.orphan_heads or []],
+                       cfg)
 
         if show_zones:
             draw_zones(display, cfg.ZONES, zone_counts,

@@ -35,8 +35,6 @@ def build_pipeline(cm, cfg, first):
     import queue
     body = cm.YOLO(cfg.BODY_MODEL)
     body.to(cfg.DEVICE)
-    if cfg.USE_FP16:
-        body.model.half()
     try:
         body.model.fuse()
     except Exception:

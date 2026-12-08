@@ -62,15 +62,11 @@ def get_models(cfg):
     """
     if "body" not in _MODELS:
         body = cm.YOLO(cfg.BODY_MODEL); body.to(cfg.DEVICE)
-        if cfg.USE_FP16:
-            body.model.half()
         try:
             body.model.fuse()
         except Exception:
             pass
         aux = cm.YOLO(cfg.BODY_MODEL); aux.to(cfg.DEVICE)
-        if cfg.USE_FP16:
-            aux.model.half()
         try:
             aux.model.fuse()
         except Exception:

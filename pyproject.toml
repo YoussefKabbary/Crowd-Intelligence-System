@@ -1,0 +1,20 @@
+# Tool settings only: the app is run as a script (crowd_master_v2.py), not
+# installed as a package. Dependencies are in requirements.txt.
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["venv", "DATA", "docs"]
+
+[tool.ruff.lint]
+# F: real errors (undefined names, unused imports/variables)
+# E9: syntax errors   B: bugbear (likely bugs)
+select = ["F", "E9", "B"]
+# B905 (zip without strict=): the zips here pair arrays built together. A
+# strict zip would turn a length mismatch into an exception that kills the
+# detection thread, which is worse than the mismatch.
+ignore = ["B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+addopts = "-q"

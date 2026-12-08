@@ -26,8 +26,8 @@
 
 <table>
 <tr>
-<td width="25%" align="center"><h3>~44 ms</h3><sub>body + head detection<br>960 px input, RTX 3050</sub></td>
-<td width="25%" align="center"><h3>+13–56 %</h3><sub>more people found<br>than at 640 px</sub></td>
+<td width="25%" align="center"><h3>~43 ms</h3><sub>full detection pass<br>laptop RTX 3050</sub></td>
+<td width="25%" align="center"><h3>+31–39 %</h3><sub>more people found<br>at the same speed</sub></td>
 <td width="25%" align="center"><h3>6 / 6</h3><sub>gate-counting<br>regression cases pass</sub></td>
 <td width="25%" align="center"><h3>28</h3><sub>issues audited<br>and fixed</sub></td>
 </tr>
@@ -137,7 +137,9 @@ This project keeps its measurements in the open, including the unflattering ones
 > **Detection accuracy on real footage is unmeasured.** Every published figure
 > here is a speed measurement. There is a harness for measuring accuracy
 > ([below](#measuring-accuracy)); it needs frames counted by hand, and those do
-> not exist yet.
+> not exist yet. That includes the "+31–39 % more people found" above: those
+> are more detections, and whether every one is a real person is not yet
+> checked.
 
 ## Version
 
@@ -203,7 +205,8 @@ Everything is overridable by environment variable — no code edits needed.
 | `CROWD_MASTER_DATA_DIR` | `./DATA` | all outputs, logs and reports |
 | `CROWD_MASTER_DEVICE` | auto | `cuda` \| `cpu` |
 | `CROWD_MASTER_FP16` | `0` | `1` = half precision on GPU (measured no faster on an RTX 3050, see below) |
-| `CROWD_MASTER_IMGSZ` | `960` | network input size; `640` is faster and finds fewer distant people |
+| `CROWD_MASTER_IMGSZ` | `960` | largest network input size; `640` is faster and finds fewer distant people |
+| `CROWD_MASTER_TARGET_FPS` | `25` | the input size steps down when detection runs below 80 % of this (`0` = fixed size) |
 | `CROWD_MASTER_BODY_MODEL` | `yolov8s.pt` | body detector weights |
 | `CROWD_MASTER_HEAD_MODEL` | `yolov8s-pose.pt` | pose model used for heads |
 | `CROWD_MASTER_TRACKER` | `bytetrack.yaml` | or `botsort.yaml` |
@@ -258,9 +261,42 @@ and `tools/bench_speed.py` prints what actually ran.
 | Sparse corridor | 0.7 / 31.0 | 0.8 / 40.4 |
 
 960 is the new default: it finds 13–56 % more people where they are small or
-far away, for about 9–12 ms more per frame. These are detections at conf 0.25,
-not verified matches; precision needs labelled frames
+far away. The extra 9–12 ms is won back by running the two networks in parallel
+(below), so the whole detection pass costs what it did before. These are
+detections at conf 0.25, not verified matches; precision needs labelled frames
 (`tests/measure_accuracy.py`).
+
+### The whole detection pass, measured
+
+`tools/profile_worker.py` runs the real detection thread (tracking, pose,
+fusion, gates, density) on a clip and times each stage. 400 frames, RTX 3050
+laptop, each version run from its own checkout:
+
+| | Glasgow: ms / bodies / heads / p95 ms | Shibuya: ms / bodies / heads / p95 ms |
+|---|---|---|
+| v5.3 (640 px, FP32, sequential) | 42.8 / 16.1 / 9.9 / 75.8 | 37.0 / 3.6 / 2.2 / 46.6 |
+| this version | 43.1 / 21.1 / 12.7 / 51.6 | 39.3 / 5.0 / 3.4 / 43.6 |
+
+Three changes produce that:
+
+- **Networks in parallel.** The pose model runs on its own thread while the
+  body model tracks. They are independent, and each one's CPU-side pre- and
+  post-processing overlaps the other's GPU work: 47.6–50.8 → 41.7–43.0 ms on
+  Glasgow, with a much steadier worst case, and identical boxes.
+- **Adaptive size that saves time.** Under load the app used to shrink the
+  *frame* while the network scaled it back up to its fixed input: the same
+  compute, less detail. Measured, the frame fell to 320×180 and was enlarged to
+  960. Now the frame keeps its size (so the tracker's coordinates never change
+  scale) and the *network input* steps down in 32 px steps, judged on the time
+  detection takes rather than on how fast frames arrive, which a 15 fps camera
+  used to read as "too slow". On the runs above it settled at 800–832 px.
+- **Aspect ratio kept.** Frames were forced to 960×540, squashing 4:3 video by a
+  quarter and portrait video to a third of its height. They are now scaled so
+  the long side is 960.
+
+One idea measured and rejected: using the pose model alone for bodies too.
+It halves the GPU work, but found 29 % fewer people on Glasgow and 75 % fewer
+on Shibuya.
 
 FP16 is now off by default because it did not help here: body inference took
 9.5 ms in FP32 and 10.5 ms in FP16 over 1000 frames. At batch size 1 a model
@@ -268,7 +304,8 @@ this small is limited by kernel launches rather than arithmetic. Turn it on with
 `CROWD_MASTER_FP16=1` and re-measure on a different GPU.
 
 ```
-venv\Scripts\python.exe tools\bench_speed.py clip.mp4 500
+venv\Scripts\python.exe tools\bench_speed.py clip.mp4 500      # the two networks alone
+venv\Scripts\python.exe tools\profile_worker.py clip.mp4 400   # the whole detection pass
 ```
 
 ### Startup time
@@ -345,8 +382,22 @@ Runs with no window, stops on its own, and writes the CSV, TXT and PDF reports.
 ## Tests
 
 ```bash
-venv/Scripts/python.exe tests/test_gate_counting.py
+venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+venv/Scripts/python.exe -m ruff check .
+venv/Scripts/python.exe -m pytest                       # unit tests, < 1 s, no GPU
+venv/Scripts/python.exe tests/test_gate_counting.py     # end to end, real models
 ```
+
+**Unit tests** (`tests/unit/`) cover the logic between the networks and the
+numbers on screen, without loading a model: gate crossings (entry, exit,
+jitter on the line, a tracker ID handed to someone on the other side), NMS
+(including the two bugs it once had), body/head fusion, the density fallback,
+adaptive confidence and input size, and the head tracker.
+
+**CI** (`.github/workflows/checks.yml`) runs lint and the unit tests on every
+push, then the gate-counting test on CPU.
+
+**Gate counting:**
 
 Generates clips with a known number of people crossing a known line. This is the
 regression test for the v5.2 bug where enabling sliced inference silently zeroed
@@ -418,8 +469,13 @@ Everything lands in `DATA/` (or `CROWD_MASTER_DATA_DIR`):
 |---|---|
 | `crowd_master_v2.py` | the whole application |
 | `tests/test_gate_counting.py` | gate-counting regression test |
+| `tests/unit/` | unit tests (pytest), no models needed |
 | `tests/measure_accuracy.py` | accuracy against hand-counted frames |
 | `tools/extract_frames.py` | pulls frames out for hand-counting |
+| `tools/bench_speed.py` | times the two networks and prints what actually ran |
+| `tools/profile_worker.py` | times each stage of the real detection thread |
+| `pyproject.toml`, `requirements-dev.txt` | ruff and pytest settings, dev tools |
+| `.github/workflows/checks.yml` | CI: lint, unit tests, gate test |
 | `tools/make_demo.py` | records the clips in [Testing](#testing) |
 | `docs/testing/` | those recordings, and their poster frames |
 | `tools/record_window.py` | runs any version unmodified and records exactly what its window shows |

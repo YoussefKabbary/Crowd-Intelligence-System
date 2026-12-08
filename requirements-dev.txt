@@ -1,0 +1,4 @@
+# Tools for checking changes: lint and the unit tests.
+#   pip install -r requirements-dev.txt
+pytest==9.2.0
+ruff==0.17.6
