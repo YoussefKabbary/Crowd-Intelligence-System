@@ -11,15 +11,9 @@ __pycache__/
 # is a per-deployment artifact, not something to ship.
 *.pth
 
-# Runtime data and generated artifacts
-DATA/replay_buffer.pkl
-DATA/*.log
-DATA/crowd_log.csv
-DATA/drift_events.csv
-DATA/crowd_report.*
-DATA/crowd_report_report.png
-DATA/snapshots/
-DATA/events/
+# Runtime data: everything the app writes (logs, reports, clips, the gates
+# drawn on screen). The app creates DATA/ itself on first run.
+DATA/
 
 # Labelled frames produced by tools/extract_frames.py
 *_labels/
@@ -28,7 +22,6 @@ DATA/events/
 install_torch.txt
 *.mp4
 v1_reference/
-DATA/_demo/
 HANDOFF.md
 
 # the recorded test runs shown in the README are meant to be published
