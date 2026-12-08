@@ -2457,17 +2457,39 @@ class DriftDetector:
         if not exists:
             self._w.writerow(["ts", "type", "score", "detail"])
 
+    # Smallest levels a change is measured against (see _change).
+    MIN_COUNT_LEVEL      = 5.0     # people
+    MIN_BRIGHTNESS_LEVEL = 10.0    # grey levels, 0-255
+
+    @staticmethod
+    def _change(before: float, after: float, floor: float) -> float:
+        """Relative change in [0, 1]: the difference over the larger level.
+
+        ★ FIX: this was abs(after - before) / (before + 1e-5). From an empty
+        room (before = 0) the first person in divided by 1e-5, so the HUD read
+        3333 or 176666 and every arrival into an empty scene was logged as a
+        drift event (20 in one minute of a one-person hallway clip).
+        Measuring against the larger of the two levels keeps the score in
+        [0, 1], which is what the HUD bar and DRIFT_THRESHOLD already assume,
+        and the floor stops 0 -> 1 person, or a black frame, from reading as a
+        complete change of scene.
+        """
+        return abs(after - before) / max(before, after, floor)
+
     def update(self, gray: np.ndarray, count: int) -> bool:
         self.bh.append(float(gray.mean()))
         self.ch.append(count)
-        if len(self.bh) < self.window:
+        # ★ FIX: was `< self.window`, so from 30 to 59 samples the "recent" half
+        # held 0-29 values (an empty slice gave NaN, a single value gave noise).
+        # Only two full windows are compared.
+        if len(self.bh) < 2 * self.window:
             return False
         mid = self.window
-        b0 = np.mean(list(self.bh)[:mid]); b1 = np.mean(list(self.bh)[mid:])
-        c0 = np.mean(list(self.ch)[:mid]); c1 = np.mean(list(self.ch)[mid:])
-        bc = abs(b1-b0)/(b0+1e-5); cc = abs(c1-c0)/(c0+1e-5)
-        raw = max(bc, cc)
-        self.drift_score = float(raw) if (raw == raw and raw != float("inf")) else 0.0
+        bh = np.fromiter(self.bh, dtype=np.float64)
+        ch = np.fromiter(self.ch, dtype=np.float64)
+        bc = self._change(bh[:mid].mean(), bh[mid:].mean(), self.MIN_BRIGHTNESS_LEVEL)
+        cc = self._change(ch[:mid].mean(), ch[mid:].mean(), self.MIN_COUNT_LEVEL)
+        self.drift_score = float(max(bc, cc))
         if self.drift_score > self.threshold:
             if not self.drift_active:
                 self.drift_events += 1
