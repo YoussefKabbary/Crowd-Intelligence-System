@@ -26,8 +26,8 @@
 
 <table>
 <tr>
-<td width="25%" align="center"><h3>~43 ms</h3><sub>full detection pass<br>laptop RTX 3050</sub></td>
-<td width="25%" align="center"><h3>+31–39 %</h3><sub>more people found<br>at the same speed</sub></td>
+<td width="25%" align="center"><h3>4–47 %</h3><sub>faster detection than v2.1<br>same or more people found</sub></td>
+<td width="25%" align="center"><h3>+33 %</h3><sub>people found in a dense crowd<br>with crowd mode (960 px)</sub></td>
 <td width="25%" align="center"><h3>6 / 6</h3><sub>gate-counting<br>regression cases pass</sub></td>
 <td width="25%" align="center"><h3>28</h3><sub>issues audited<br>and fixed</sub></td>
 </tr>
@@ -137,7 +137,7 @@ This project keeps its measurements in the open, including the unflattering ones
 > **Detection accuracy on real footage is unmeasured.** Every published figure
 > here is a speed measurement. There is a harness for measuring accuracy
 > ([below](#measuring-accuracy)); it needs frames counted by hand, and those do
-> not exist yet. That includes the "+31–39 % more people found" above: those
+> not exist yet. That includes the "+33 % people found" in crowd mode: those
 > are more detections, and whether every one is a real person is not yet
 > checked.
 
@@ -205,7 +205,7 @@ Everything is overridable by environment variable — no code edits needed.
 | `CROWD_MASTER_DATA_DIR` | `./DATA` | all outputs, logs and reports |
 | `CROWD_MASTER_DEVICE` | auto | `cuda` \| `cpu` |
 | `CROWD_MASTER_FP16` | `0` | `1` = half precision on GPU (measured no faster on an RTX 3050, see below) |
-| `CROWD_MASTER_IMGSZ` | `960` | largest network input size; `640` is faster and finds fewer distant people |
+| `CROWD_MASTER_IMGSZ` | `640` | network input size; `960` = crowd mode, finds more small, distant people at a cost (see below) |
 | `CROWD_MASTER_TARGET_FPS` | `25` | the input size steps down when detection runs below 80 % of this (`0` = fixed size) |
 | `CROWD_MASTER_BODY_MODEL` | `yolov8s.pt` | body detector weights |
 | `CROWD_MASTER_HEAD_MODEL` | `yolov8s-pose.pt` | pose model used for heads |
@@ -254,42 +254,40 @@ no `imgsz` was passed, so ultralytics used its default of 640, and the
 call. Both are now explicit settings (`CROWD_MASTER_IMGSZ`, `CROWD_MASTER_FP16`)
 and `tools/bench_speed.py` prints what actually ran.
 
-| Clip | 640 px: people / ms | 960 px: people / ms |
-|---|---|---|
-| Glasgow, dense | 19.7 / 35.5 | 22.2 / 44.0 |
-| Shibuya, small distant people | 3.6 / 30.1 | 5.6 / 41.7 |
-| Sparse corridor | 0.7 / 31.0 | 0.8 / 40.4 |
-
-960 is the new default: it finds 13–56 % more people where they are small or
-far away. The extra 9–12 ms is won back by running the two networks in parallel
-(below), so the whole detection pass costs what it did before. These are
-detections at conf 0.25, not verified matches; precision needs labelled frames
-(`tests/measure_accuracy.py`).
-
 ### The whole detection pass, measured
 
 `tools/profile_worker.py` runs the real detection thread (tracking, pose,
 fusion, gates, density) on a clip and times each stage. 400 frames, RTX 3050
-laptop, each version run from its own checkout:
+laptop; all three were run back to back so they share the same machine state
+(absolute numbers move by 20 % or more between sessions on this laptop, so only
+compare within one table):
 
-| | Glasgow: ms / bodies / heads / p95 ms | Shibuya: ms / bodies / heads / p95 ms |
-|---|---|---|
-| v5.3 (640 px, FP32, sequential) | 42.8 / 16.1 / 9.9 / 75.8 | 37.0 / 3.6 / 2.2 / 46.6 |
-| this version | 43.1 / 21.1 / 12.7 / 51.6 | 39.3 / 5.0 / 3.4 / 43.6 |
+| Clip | v2.1 (640 px) | this version, 640 px (default) | this version, 960 px |
+|---|---|---|---|
+| Hallway, 1–2 people close up | 36.3 ms · 0.9 people | **29.0 ms** · 0.9 | 41.9 ms · 0.9 |
+| Glasgow, dense crowd | 54.1 ms · 15.9 | **52.1 ms** · 16.0 | 45.4 ms · **21.1** |
+| Shibuya, distant people | 50.1 ms · 3.4 | **26.7 ms** · 3.6 | 50.5 ms · 3.5 |
 
-Three changes produce that:
+At the same input size this version is faster on every clip and finds at least
+as many people, so 640 is the default. **Crowd mode** (`CROWD_MASTER_IMGSZ=960`)
+found a third more people in the dense Glasgow crowd and nothing extra where
+people are large, where it only costs time; use it for wide shots of crowds.
+These are detections at conf 0.25, not verified matches; precision needs
+labelled frames (`tests/measure_accuracy.py`).
+
+What changed:
 
 - **Networks in parallel.** The pose model runs on its own thread while the
   body model tracks. They are independent, and each one's CPU-side pre- and
-  post-processing overlaps the other's GPU work: 47.6–50.8 → 41.7–43.0 ms on
-  Glasgow, with a much steadier worst case, and identical boxes.
+  post-processing overlaps the other's GPU work. Same boxes, less time, and a
+  much steadier worst case.
 - **Adaptive size that saves time.** Under load the app used to shrink the
   *frame* while the network scaled it back up to its fixed input: the same
   compute, less detail. Measured, the frame fell to 320×180 and was enlarged to
   960. Now the frame keeps its size (so the tracker's coordinates never change
   scale) and the *network input* steps down in 32 px steps, judged on the time
   detection takes rather than on how fast frames arrive, which a 15 fps camera
-  used to read as "too slow". On the runs above it settled at 800–832 px.
+  used to read as "too slow".
 - **Aspect ratio kept.** Frames were forced to 960×540, squashing 4:3 video by a
   quarter and portrait video to a third of its height. They are now scaled so
   the long side is 960.

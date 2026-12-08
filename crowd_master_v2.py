@@ -452,11 +452,18 @@ class Config:
     # Measured with tools/bench_speed.py (body+head, conf 0.25, 300 frames):
     #   glasgow  20 people/frame:  640 -> 19.7 found, 35.5 ms   960 -> 22.2, 44.0 ms
     #   shibuya  sparse, distant:  640 ->  3.6 found, 30.1 ms   960 ->  5.6, 41.7 ms
-    # 960 finds more of the small, distant people the counter exists for, for
-    # about 9-12 ms more per frame. These are detections, not verified
-    # matches: precision still needs labelled frames (tests/measure_accuracy).
-    # CROWD_MASTER_IMGSZ=640 restores the old speed.
-    IMGSZ = int(os.getenv("CROWD_MASTER_IMGSZ", "960"))
+    # Whole detection pass (tools/profile_worker.py, 400 frames, all versions
+    # run back to back on the same machine state):
+    #                 v2.1 (640)        this, 640         this, 960
+    #   hallway       36.3 ms / 0.9     29.0 ms / 0.9     41.9 ms / 0.9
+    #   glasgow       54.1 ms / 15.9    52.1 ms / 16.0    45.4 ms / 21.1
+    #   shibuya       50.1 ms / 3.4     26.7 ms / 3.6     50.5 ms / 3.5
+    # 640 is the default: faster than v2.1 on every clip and finds at least as
+    # many people. 960 finds a third more in a dense crowd of small figures
+    # (glasgow) and nothing extra where people are large (hallway), where it
+    # only costs time — so it is a setting for crowd scenes, not the default.
+    # Detections, not verified matches: precision needs labelled frames.
+    IMGSZ = int(os.getenv("CROWD_MASTER_IMGSZ", "640"))
 
     # ── Adaptive network size ─────────────────────────────────
     # When detection cannot keep up with TARGET_FPS, the network input size
