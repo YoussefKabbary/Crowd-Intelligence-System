@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 ╔══════════════════════════════════════════════════════════════════════╗
-║  CROWD MASTER  |  Enterprise AI Surveillance Platform  v5.3         ║
+║  CROWD MASTER  |  Enterprise AI Surveillance Platform  v2.2         ║
 ║  ─────────────────────────────────────────────────────────────────  ║
 ║  NEW IN v5.3  (audit fixes — see AUDIT.md):                          ║
 ║    ✓ Tracking is never lost: slicing/TTA now augment the tracked    ║
@@ -2074,6 +2074,10 @@ class DetectionWorker(threading.Thread):
         self._prev_body   = deque(maxlen=5)
         self.use_tta      = cfg.USE_TTA
         self._infer_times = deque(maxlen=60)
+        # Whole-session totals for the report. _infer_times keeps only the last
+        # 60 passes (it drives live decisions), so its mean is not a session figure.
+        self._infer_total_ms = 0.0
+        self._infer_passes   = 0
         self._box_ema: Dict[int, np.ndarray] = {}
         self._BOX_ALPHA = 0.88   # ★ FIX: was 0.60 → faster box following
         # Detection toggle (O key)
@@ -2423,6 +2427,8 @@ class DetectionWorker(threading.Thread):
 
         infer_ms = (time.perf_counter() - t0) * 1000
         self._infer_times.append(infer_ms)
+        self._infer_total_ms += infer_ms
+        self._infer_passes   += 1
         if not self._last_had_extras:
             self._plain_ms.append(infer_ms)
 
@@ -2527,6 +2533,11 @@ class DetectionWorker(threading.Thread):
 
     def avg_infer_ms(self) -> float:
         return float(np.mean(self._infer_times)) if self._infer_times else 0.0
+
+    def session_infer_stats(self) -> Tuple[int, float]:
+        """(detection passes, mean ms per pass) over the whole session."""
+        n = self._infer_passes
+        return n, (self._infer_total_ms / n if n else 0.0)
 
     def stop(self):
         self._stop.set()
@@ -2771,7 +2782,7 @@ class PeakTimeTracker:
         lines: List[str] = []
 
         lines.append("=" * 70)
-        lines.append("   CROWD MASTER  |  ENTERPRISE SESSION REPORT  v5.0")
+        lines.append(f"   CROWD MASTER  |  ENTERPRISE SESSION REPORT  v{APP_VERSION}")
         lines.append("=" * 70)
         lines.append(f"  Generated   : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         lines.append(f"  Video       : {Path(cfg.VIDEO_PATH).name}")
@@ -4343,7 +4354,7 @@ def run(cfg: Config):
         "Starting REST API...",
         "System ready!",
     ]
-    loader = LoadingScreen("Crowd Master v5  |  Enterprise Edition", load_steps)
+    loader = LoadingScreen(f"Crowd Master v{APP_VERSION}  |  Enterprise Edition", load_steps)
 
     loader.step("Loading CNN model...")
     cnn_model = CrowdCNN().to(cfg.DEVICE)
@@ -4654,7 +4665,7 @@ def run(cfg: Config):
         if display_enabled:
             cv2.setWindowTitle(
                 WIN_NAME,
-                f"Crowd Master v5  |  {frame_w}x{frame_h}  |  "
+                f"Crowd Master v{APP_VERSION}  |  {frame_w}x{frame_h}  |  "
                 f"People:{snap.final_count}  Accurate:{getattr(snap,'accurate_count',snap.final_count)}  "
                 f"Gates In:{gate_mgr.total_entry} Out:{gate_mgr.total_exit}  |  "
                 f"Spd:{player.speed:.1f}x  Zm:{pz.zoom:.1f}x  |  "
@@ -4876,15 +4887,18 @@ def run(cfg: Config):
     if highgui_available():
         cv2.destroyAllWindows()
 
+    # Whole session, not the last 60 passes, and not the clip's frame number,
+    # which restarts every time a looping file starts over.
+    n_passes, session_ms = det_worker.session_infer_stats()
     session_stats = {
-        "frames":       last_frame_id,
+        "frames":       n_passes,
         "updates":      learner.updates,
         "drifts":       drift_det.drift_events,
         # The CNN regressor only runs with online learning on; without it its
         # "error" is just the mean count, which reads like a real error rate.
         "mae_cnn":      feedback.mae_cnn if cfg.ENABLE_ONLINE_LEARNING else None,
         "mae_lstm":     feedback.mae_lstm,
-        "avg_infer_ms": det_worker.avg_infer_ms(),
+        "avg_infer_ms": session_ms,
         "display_fps":  analytics.avg_display_fps(),
         "event_clips":  recorder.saved if recorder is not None else 0,
     }
