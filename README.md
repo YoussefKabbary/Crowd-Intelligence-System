@@ -172,7 +172,7 @@ venv\Scripts\python.exe -m pip install -r requirements.txt
 Then either double-click `run_crowd_master.cmd`, or:
 
 ```bash
-venv\Scripts\python.exe crowd_master_v2.py
+venv\Scripts\python.exe -m crowd_master
 ```
 
 With no `CROWD_MASTER_VIDEO` set, a launcher window opens so you can browse for
@@ -422,7 +422,7 @@ start off-loopback without a key, and clients then send `X-API-Key`.
 ```bash
 CROWD_MASTER_HEADLESS=1 CROWD_MASTER_MAX_FRAMES=400 \
 CROWD_MASTER_VIDEO=clip.mp4 CROWD_MASTER_DATA_DIR=out \
-venv/Scripts/python.exe crowd_master_v2.py
+venv/Scripts/python.exe -m crowd_master
 ```
 
 Runs with no window, stops on its own, and writes the CSV, TXT and PDF reports.
@@ -436,14 +436,19 @@ venv/Scripts/python.exe -m pytest                       # unit tests, < 1 s, no 
 venv/Scripts/python.exe tests/test_gate_counting.py     # end to end, real models
 ```
 
+The tests and tools run the `crowd_master` package. Set `CROWD_MASTER_IMPL=single`
+to run them on the single-file copy instead (`tools/compare_single_file.py` lists
+what differs between the two).
+
 **Unit tests** (`tests/unit/`) cover the logic between the networks and the
 numbers on screen, without loading a model: gate crossings (entry, exit,
 jitter on the line, a tracker ID handed to someone on the other side), NMS
 (including the two bugs it once had), body/head fusion, the density fallback,
 adaptive confidence and input size, and the head tracker.
 
-**CI** (`.github/workflows/checks.yml`) runs lint and the unit tests on every
-push, then the gate-counting test on CPU.
+**CI** (`.github/workflows/checks.yml`) runs lint and the unit tests (on the
+package and on the single-file copy) on every push, then the gate-counting test
+on CPU.
 
 **Gate counting:**
 
@@ -515,7 +520,8 @@ Everything lands in `DATA/` (or `CROWD_MASTER_DATA_DIR`):
 
 | Path | What it is |
 |---|---|
-| `crowd_master_v2.py` | the whole application |
+| `crowd_master/` | the application, as a package: `python -m crowd_master` (modules below) |
+| `crowd_master_v2.py` | the same program in one file, kept for trying new features; changes that work move to the package |
 | `tests/test_gate_counting.py` | gate-counting regression test |
 | `tests/unit/` | unit tests (pytest), no models needed |
 | `tests/measure_accuracy.py` | accuracy against hand-counted frames |
@@ -528,6 +534,24 @@ Everything lands in `DATA/` (or `CROWD_MASTER_DATA_DIR`):
 | `docs/testing/` | those recordings, and their poster frames |
 | `tools/record_window.py` | runs any version unmodified and records exactly what its window shows |
 | `AUDIT.md` | code review: defects, measurements, what is outstanding |
+| `tools/compare_single_file.py` | lists what differs between the single file and the package |
+| `tools/cm_loader.py` | loads the package (or the single file) for the tests and tools |
+
+Inside `crowd_master/`:
+
+| Module | What it does |
+|---|---|
+| `app.py` | main loop: frames, display, keys, end-of-session reports; `main()` entry point |
+| `config.py` | all settings (`Config`, environment variables) and the video source |
+| `runtime.py` | dependency check, torch / OpenCV settings, log file; imported first |
+| `display.py` | OpenCV window checks and the window title |
+| `gates.py` | counting lines: crossing logic, drawing, saving, totals |
+| `video.py`, `audio.py` | playback at the source frame rate; audio through ffplay |
+| `detection/` | YOLO loading (TensorRT when present), tiled inference, head detection, body/head fusion, tracker, and the detection thread (`worker.py`) |
+| `learning/` | crowd CNN, forecaster, anomaly autoencoder, online fine-tuning, scheduled retraining |
+| `analytics/` | drift and thresholds, zones, peaks and the text report, heatmap, event clips, CSV log, the analytics thread |
+| `ui/` | HUD, boxes and zones, key reference, pan and zoom, loading screen, source launcher |
+| `api.py`, `report.py`, `util.py` | local HTTP API, PDF report, number formatting |
 
 ## Notes
 

@@ -20,11 +20,10 @@ TMP = Path(tempfile.mkdtemp(prefix="crowdmaster_gate_"))
 os.environ["CROWD_MASTER_DATA_DIR"] = str(TMP)
 
 import cv2
-import importlib.util
+sys.path.insert(0, str(ROOT / "tools"))
+from cm_loader import load as load_crowd_master   # noqa: E402  (package, or the single file)
 
-spec = importlib.util.spec_from_file_location("cm", ROOT / "crowd_master_v2.py")
-cm = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cm)
+cm = load_crowd_master(ROOT)
 
 sys.path.insert(0, str(Path(__file__).parent))
 from make_gate_clip import build           # noqa: E402

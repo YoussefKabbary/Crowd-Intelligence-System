@@ -13,7 +13,6 @@ still apply), so the numbers match what the app does on this machine. Models
 load the way the app loads them: a TensorRT engine next to a .pt is used when
 one exists. Set CROWD_MASTER_TRT=0 to measure PyTorch.
 """
-import importlib.util
 import os
 import statistics
 import sys
@@ -29,9 +28,9 @@ sys.path.insert(0, str(ROOT))
 import cv2                          # noqa: E402
 import torch                        # noqa: E402
 
-spec = importlib.util.spec_from_file_location("cm", ROOT / "crowd_master_v2.py")
-cm = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cm)
+from cm_loader import load as load_crowd_master   # noqa: E402  (package, or the single file)
+
+cm = load_crowd_master(ROOT)
 
 
 def pct(values, q):

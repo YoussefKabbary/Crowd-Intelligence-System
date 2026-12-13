@@ -29,8 +29,8 @@ Options let you measure a change without editing the code:
 """
 import argparse
 import csv
-import importlib.util
 import os
+import sys
 import queue
 import time
 import warnings
@@ -38,14 +38,13 @@ from pathlib import Path
 
 warnings.filterwarnings("ignore")
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from cm_loader import load as load_crowd_master   # noqa: E402  (package, or the single file)
 
 
 def load_module(data_dir: Path):
     os.environ["CROWD_MASTER_DATA_DIR"] = str(data_dir)
-    spec = importlib.util.spec_from_file_location("cm", ROOT / "crowd_master_v2.py")
-    cm = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cm)
-    return cm
+    return load_crowd_master(ROOT)
 
 
 def read_labels(path: str):

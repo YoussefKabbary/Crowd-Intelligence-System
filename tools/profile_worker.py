@@ -7,7 +7,6 @@ visible too.
 
     venv\\Scripts\\python.exe tools\\profile_worker.py path\\to\\clip.mp4 [frames]
 """
-import importlib.util
 import os
 import queue
 import statistics
@@ -27,9 +26,9 @@ os.environ.setdefault("CROWD_MASTER_DATA_DIR", tempfile.mkdtemp(prefix="cm_prof_
 
 import cv2                          # noqa: E402
 
-spec = importlib.util.spec_from_file_location("cm", ROOT / "crowd_master_v2.py")
-cm = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cm)
+from cm_loader import load as load_crowd_master   # noqa: E402  (package, or the single file)
+
+cm = load_crowd_master(ROOT)
 
 TIMES = defaultdict(list)
 _counting = threading.Event()

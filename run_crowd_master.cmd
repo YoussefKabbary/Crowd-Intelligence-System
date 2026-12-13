@@ -14,7 +14,7 @@ if not exist "venv\Scripts\python.exe" (
     exit /b 1
 )
 
-"venv\Scripts\python.exe" "crowd_master_v2.py"
+"venv\Scripts\python.exe" -m crowd_master
 set "exit_code=%ERRORLEVEL%"
 
 if not "%exit_code%"=="0" (

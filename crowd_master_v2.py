@@ -1,4 +1,10 @@
 # -*- coding: utf-8 -*-
+# ─────────────────────────────────────────────────────────────────────────
+# SINGLE-FILE COPY, FOR TRYING NEW FEATURES ONLY.
+# The maintained version is the crowd_master package (python -m crowd_master).
+# This file holds the same code in one place so a new idea can be tried quickly;
+# once it works it is moved into the package. The unit tests run against both.
+# ─────────────────────────────────────────────────────────────────────────
 """
 ╔══════════════════════════════════════════════════════════════════════╗
 ║  CROWD MASTER  |  Enterprise AI Surveillance Platform  v2.2         ║

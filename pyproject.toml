@@ -1,5 +1,5 @@
-# Tool settings only: the app is run as a script (crowd_master_v2.py), not
-# installed as a package. Dependencies are in requirements.txt.
+# Tool settings only. The app is the crowd_master package, run from the project
+# folder with `python -m crowd_master`; dependencies are in requirements.txt.
 
 [tool.ruff]
 target-version = "py311"
@@ -14,6 +14,11 @@ select = ["F", "E9", "B"]
 # strict zip would turn a length mismatch into an exception that kills the
 # detection thread, which is worse than the mismatch.
 ignore = ["B905"]
+
+[tool.ruff.lint.per-file-ignores]
+# These imports are the dependency check: they run first and stop with a clear
+# message when the app is started with a Python that lacks torch or ultralytics.
+"crowd_master/runtime.py" = ["F401"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit"]

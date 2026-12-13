@@ -25,6 +25,10 @@ jobs:
         run: ruff check .
       - name: Unit tests (no models, no GPU)
         run: pytest
+      - name: Unit tests on the single-file copy
+        run: pytest
+        env:
+          CROWD_MASTER_IMPL: single
 
   gate-counting:
     # The end-to-end regression test: real models, synthetic clips with a known
