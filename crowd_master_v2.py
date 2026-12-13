@@ -3879,7 +3879,7 @@ class VideoLauncher:
         """Show GUI, return chosen video path or None if cancelled."""
         if not _TK_AVAILABLE:
             logger.warning("tkinter not available — skipping GUI launcher.")
-            return cfg.VIDEO_PATH if os.path.exists(cfg.VIDEO_PATH) else None
+            return self.cfg.VIDEO_PATH if os.path.exists(self.cfg.VIDEO_PATH) else None
 
         root = tk.Tk()
         root.title("Crowd Master v5  —  Select Source")
