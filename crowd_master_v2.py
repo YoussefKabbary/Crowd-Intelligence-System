@@ -2644,18 +2644,38 @@ class AdaptiveThreshold:
 #  FEEDBACK LOOP
 # ══════════════════════════════════════════════════════════════
 class FeedbackLoop:
+    """Scores the count model and the 5-second forecast against the detector.
+
+    ★ FIX: the forecast error used to be abs(ph[-5] - yolo): ONE sample, and
+    ph[-5] was the forecast from five analytics ticks earlier (~0.4 s at the
+    usual rate), not five seconds. The report printed it as "Forecast MAE 5s",
+    so a single lucky tick read as 0.00. Each forecast is now kept until it
+    is actually 5 s old, scored against the count at that moment, and
+    mae_lstm is the mean over every forecast scored this session.
+    """
+    HORIZON_SEC = 5.0
+
     def __init__(self):
         self.yh = deque(maxlen=100)
         self.ch = deque(maxlen=100)
-        self.ph = deque(maxlen=100)
+        self._due: deque = deque()          # (time it falls due, predicted count)
+        self._err_sum = 0.0
+        self.mae_lstm_n = 0                 # forecasts scored so far
         self.mae_cnn  = 0.0
         self.mae_lstm = 0.0
 
-    def update(self, yolo: int, cnn: int, lstm_5s: int):
+    def update(self, yolo: int, cnn: int, lstm_5s: int,
+               now: Optional[float] = None):
+        now = time.monotonic() if now is None else now
         self.yh.append(yolo); self.ch.append(cnn)
-        if len(self.ph) >= 5:
-            self.mae_lstm = abs(self.ph[-5] - yolo)
-        self.ph.append(lstm_5s)
+        while self._due and self._due[0][0] <= now:
+            _, predicted = self._due.popleft()
+            self._err_sum += abs(predicted - yolo)
+            self.mae_lstm_n += 1
+            self.mae_lstm = self._err_sum / self.mae_lstm_n
+        # The forecaster moves once a second; one sample a second is enough.
+        if not self._due or now + self.HORIZON_SEC - self._due[-1][0] >= 1.0:
+            self._due.append((now + self.HORIZON_SEC, lstm_5s))
         if len(self.yh) >= 5:
             self.mae_cnn = float(np.mean([
                 abs(c-y) for c,y in
@@ -2827,7 +2847,7 @@ class PeakTimeTracker:
         lines.append(f"  Online updates    : {session_stats.get('updates', 0)}")
         lines.append(f"  Drift events      : {session_stats.get('drifts', 0)}")
         lines.append(f"  CNN MAE vs YOLO   : {fmt_metric(session_stats.get('mae_cnn'))}")
-        lines.append(f"  Forecaster MAE 5s : {session_stats.get('mae_lstm', 0):.2f}")
+        lines.append(f"  Forecaster MAE 5s : {fmt_metric(session_stats.get('mae_lstm'))}")
         lines.append("")
 
         lines.append("── CROWD STATISTICS ───────────────────────────────────────────")
@@ -2900,7 +2920,7 @@ class PeakTimeTracker:
         lines.append("")
         lines.append("── DETECTION QUALITY SUMMARY ──────────────────────────────────")
         lines.append(f"  Avg CNN MAE vs YOLO : {fmt_metric(session_stats.get('mae_cnn'))}")
-        lines.append(f"  Forecast MAE (5s)   : {session_stats.get('mae_lstm',0):.2f}")
+        lines.append(f"  Forecast MAE (5s)   : {fmt_metric(session_stats.get('mae_lstm'))}")
         avg_ms = session_stats.get('avg_infer_ms', 0)
         fps_est = 1000.0/max(avg_ms,1)
         lines.append(f"  Avg inference ms    : {avg_ms:.1f}  (~{fps_est:.1f} det/s)")
@@ -3794,7 +3814,7 @@ def generate_pdf_report(peak_track: PeakTimeTracker,
         ("Online updates", str(session_stats.get("updates",0))),
         ("Drift events",   str(session_stats.get("drifts",0))),
         ("CNN MAE",        fmt_metric(session_stats.get("mae_cnn"))),
-        ("Forecast MAE 5s", f"{session_stats.get('mae_lstm',0):.2f}"),
+        ("Forecast MAE 5s", fmt_metric(session_stats.get("mae_lstm"))),
         ("Body model",     f"{cfg.BODY_MODEL} ({getattr(cfg, 'BODY_BACKEND', '') or 'PyTorch'})"),
         ("Head model",     f"{cfg.HEAD_MODEL} ({getattr(cfg, 'HEAD_BACKEND', '') or 'PyTorch'})"),
         ("Tracker",        cfg.TRACKER),
@@ -4897,7 +4917,8 @@ def run(cfg: Config):
         # The CNN regressor only runs with online learning on; without it its
         # "error" is just the mean count, which reads like a real error rate.
         "mae_cnn":      feedback.mae_cnn if cfg.ENABLE_ONLINE_LEARNING else None,
-        "mae_lstm":     feedback.mae_lstm,
+        # None until a forecast is 5 s old: "off", not a perfect-looking 0.00.
+        "mae_lstm":     feedback.mae_lstm if feedback.mae_lstm_n else None,
         "avg_infer_ms": session_ms,
         "display_fps":  analytics.avg_display_fps(),
         "event_clips":  recorder.saved if recorder is not None else 0,

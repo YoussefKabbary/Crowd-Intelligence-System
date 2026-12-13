@@ -246,3 +246,15 @@ def test_a_moving_head_keeps_one_track(heads):
 def test_a_component_that_did_not_run_reports_off(cm):
     assert cm.fmt_metric(None) == "off"     # not 0.00, which would read as perfect
     assert cm.fmt_metric(1.5) == "1.50"
+
+
+def test_forecast_error_is_scored_five_seconds_later(cm):
+    fb = cm.FeedbackLoop()
+    fb.update(10, 0, 12, now=0.0)                 # "in 5 s there will be 12"
+    for t in (0.1, 0.5, 2.0, 4.9):                # fast ticks must not score it early
+        fb.update(10, 0, 12, now=t)
+    assert fb.mae_lstm_n == 0
+    fb.update(11, 0, 11, now=5.0)                 # 5 s later there are 11
+    assert fb.mae_lstm_n == 1 and fb.mae_lstm == 1.0
+    fb.update(11, 0, 11, now=7.0)                 # the 2.0 s forecast (12) vs 11 again
+    assert fb.mae_lstm_n == 2 and fb.mae_lstm == 1.0

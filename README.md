@@ -310,6 +310,11 @@ What changed:
   scale) and the *network input* steps down in 32 px steps, judged on the time
   detection takes rather than on how fast frames arrive, which a 15 fps camera
   used to read as "too slow".
+- **Session report figures cover the session.** "Frames" was the clip's frame
+  number at exit (it restarts every time a looping file starts over), "Avg
+  infer ms" was the last 60 passes, and "Forecast MAE 5s" was one sample of a
+  forecast made about 0.4 s earlier. All three now cover the whole session, and
+  each 5-second forecast is scored when it is actually 5 seconds old.
 - **Aspect ratio kept.** Frames were forced to 960×540, squashing 4:3 video by a
   quarter and portrait video to a third of its height. They are now scaled so
   the long side is 960.
