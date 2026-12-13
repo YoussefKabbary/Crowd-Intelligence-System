@@ -26,7 +26,7 @@
 
 <table>
 <tr>
-<td width="25%" align="center"><h3>2×</h3><sub>faster detection than v2.1 with TensorRT<br>same or more people found</sub></td>
+<td width="25%" align="center"><h3>2×</h3><sub>faster detection than v2.0 / v2.1 with TensorRT<br>same or more people found</sub></td>
 <td width="25%" align="center"><h3>+56 %</h3><sub>people detected at a distance<br>with crowd mode (960 px)</sub></td>
 <td width="25%" align="center"><h3>6 / 6</h3><sub>gate-counting<br>regression cases pass</sub></td>
 <td width="25%" align="center"><h3>28</h3><sub>issues audited<br>and fixed</sub></td>
@@ -271,11 +271,14 @@ another, three rounds in a row; the table is the quietest round. Absolute times
 on this laptop move by 30 % or more with background load, so compare within
 the table only.
 
-| Clip | v2.1, 640 px | v2.2, PyTorch, 640 px | v2.2, TensorRT, 640 px | v2.2, TensorRT, 960 px (crowd mode) |
+| Clip | v2.0 / v2.1, 640 px | v2.2, PyTorch, 640 px | v2.2, TensorRT, 640 px | v2.2, TensorRT, 960 px (crowd mode) |
 |---|---|---|---|---|
 | Hallway, 1–2 people close up | 25.5 ms · 0.6 people | 22.1 ms · 0.6 | **12.0 ms** · 0.6 | 18.0 ms · 0.6 |
 | Glasgow, dense crowd | 35.1 ms · 18.6 | 32.3 ms · 19.7 | **16.9 ms** · 19.8 | 23.3 ms · **22.2** |
 | Shibuya, distant people | 30.7 ms · 3.6 | 24.2 ms · 3.6 | **14.7 ms** · 3.6 | 21.0 ms · **5.6** |
+
+v2.0 and v2.1 run the same detection code (v2.1 changed only where the heatmap
+is drawn), so one column stands for both; it was measured on v2.1.
 
 Across all three rounds:
 

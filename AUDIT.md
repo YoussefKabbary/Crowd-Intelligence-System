@@ -5,7 +5,7 @@ machine (RTX 3050 Laptop, CUDA 13.0, torch 2.11.0+cu130, ultralytics 8.4.99).
 The result is v5.3.
 
 > v5.2 and v5.3 are the internal version numbers used before the public
-> releases. The v5.3 fixes are part of every release from v2.1 on.
+> releases. The v5.3 fixes are part of every public release, from v2.0 on.
 
 ---
 
