@@ -164,7 +164,7 @@ venv\Scripts\python.exe -m pip install -r requirements.txt
 Then either double-click `run_crowd_master.cmd`, or:
 
 ```bash
-venv\Scripts\python.exe crowd_master_v2.py
+venv\Scripts\python.exe -m crowd_master
 ```
 
 With no `CROWD_MASTER_VIDEO` set, a launcher window opens so you can browse for
@@ -299,7 +299,7 @@ start off-loopback without a key, and clients then send `X-API-Key`.
 ```bash
 CROWD_MASTER_HEADLESS=1 CROWD_MASTER_MAX_FRAMES=400 \
 CROWD_MASTER_VIDEO=clip.mp4 CROWD_MASTER_DATA_DIR=out \
-venv/Scripts/python.exe crowd_master_v2.py
+venv/Scripts/python.exe -m crowd_master
 ```
 
 Runs with no window, stops on its own, and writes the CSV, TXT and PDF reports.
@@ -375,7 +375,8 @@ Everything lands in `DATA/` (or `CROWD_MASTER_DATA_DIR`):
 
 | Path | What it is |
 |---|---|
-| `crowd_master_v2.py` | the whole application |
+| `crowd_master/` | the application, as a package: `python -m crowd_master` (modules below) |
+| `crowd_master_v2.py` | the same program in one file, kept for trying new features; changes that work move to the package |
 | `tests/test_gate_counting.py` | gate-counting regression test |
 | `tests/measure_accuracy.py` | accuracy against hand-counted frames |
 | `tools/extract_frames.py` | pulls frames out for hand-counting |
@@ -383,6 +384,24 @@ Everything lands in `DATA/` (or `CROWD_MASTER_DATA_DIR`):
 | `docs/testing/` | those recordings, and their poster frames |
 | `tools/record_window.py` | runs any version unmodified and records exactly what its window shows |
 | `AUDIT.md` | code review: defects, measurements, what is outstanding |
+| `tools/compare_single_file.py` | lists what differs between the single file and the package |
+| `tools/cm_loader.py` | loads the package (or, with `CROWD_MASTER_IMPL=single`, the single file) for the tests and tools |
+
+Inside `crowd_master/`:
+
+| Module | What it does |
+|---|---|
+| `app.py` | main loop: frames, display, keys, end-of-session reports; `main()` entry point |
+| `config.py` | all settings (`Config`, environment variables) and the video source |
+| `runtime.py` | dependency check, torch / OpenCV settings, log file; imported first |
+| `display.py` | OpenCV window checks and the window title |
+| `gates.py` | counting lines: crossing logic, drawing, saving, totals |
+| `video.py`, `audio.py` | playback at the source frame rate; audio through ffplay |
+| `detection/` | tiled inference, head detection, body/head fusion, tracker, and the detection thread (`worker.py`) |
+| `learning/` | crowd CNN, forecaster, anomaly autoencoder, online fine-tuning, scheduled retraining |
+| `analytics/` | drift and thresholds, zones, peaks and the text report, heatmap, event clips, CSV log, the analytics thread |
+| `ui/` | HUD, boxes and zones, key reference, pan and zoom, loading screen, source launcher |
+| `api.py`, `report.py` | local HTTP API, PDF report |
 
 ## Notes
 
@@ -392,4 +411,4 @@ tests rather than from reading the code.
 
 ## License
 
-MIT — see `LICENSE`.
+© 2026 Youssef Kabbary. All rights reserved — see `LICENSE`.

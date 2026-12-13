@@ -5,7 +5,7 @@
       "name": "Crowd Master",
       "type": "debugpy",
       "request": "launch",
-      "program": "${workspaceFolder}\\crowd_master_v2.py",
+      "module": "crowd_master",
       "python": "${workspaceFolder}\\venv\\Scripts\\python.exe",
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
@@ -15,7 +15,7 @@
       "name": "Crowd Master (headless, 600 frames)",
       "type": "debugpy",
       "request": "launch",
-      "program": "${workspaceFolder}\\crowd_master_v2.py",
+      "module": "crowd_master",
       "python": "${workspaceFolder}\\venv\\Scripts\\python.exe",
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
@@ -24,6 +24,16 @@
         "CROWD_MASTER_HEADLESS": "1",
         "CROWD_MASTER_MAX_FRAMES": "600"
       }
+    },
+    {
+      "name": "Crowd Master (single-file copy)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}\\crowd_master_v2.py",
+      "python": "${workspaceFolder}\\venv\\Scripts\\python.exe",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
     },
     {
       "name": "Gate counting test",
