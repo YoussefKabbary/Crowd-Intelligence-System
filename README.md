@@ -170,6 +170,11 @@ venv\Scripts\python.exe -m crowd_master
 With no `CROWD_MASTER_VIDEO` set, a launcher window opens so you can browse for
 a video or pick a camera.
 
+**Where the code is.** The app runs from the `crowd_master` package; that is the
+code to read and change (see [Project layout](#project-layout)).
+`crowd_master_v2.py` is the same program in one long file, kept **for trying new
+features only**; once a feature works there it is moved into the package.
+
 ## Keys
 
 | Key | Action | Key | Action |
