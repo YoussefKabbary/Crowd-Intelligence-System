@@ -1017,8 +1017,11 @@ class AudioPlayerThread(threading.Thread):
                 "-volume", str(vol_int),  # ★ FIX: actual volume control
                 self._path,
             ]
+            # No console window for the audio player when the app itself has
+            # none (the double-click Windows build would otherwise flash one).
             self._proc = subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self._play_t = time.perf_counter()
             logger.info(f"Audio: playing {start_sec:.1f}s vol={vol_int}% PID={self._proc.pid}")
         except Exception as e:
