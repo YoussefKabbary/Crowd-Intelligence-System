@@ -4558,7 +4558,6 @@ def run(cfg: Config):
     enhance_mode  = False
     quit_flag     = False
     zone_counts: Dict[str, int] = {z: 0 for z in cfg.ZONES}
-    last_frame_id = 0
     last_frame    = None
     needs_redraw  = True   # force the first paint
     fps_hist      = deque(maxlen=30)
@@ -4583,7 +4582,6 @@ def run(cfg: Config):
         got_new = False
         try:
             fid, raw = player.display_queue.get_nowait()
-            last_frame_id = fid
             last_frame    = raw
             got_new       = True
         except queue.Empty:
