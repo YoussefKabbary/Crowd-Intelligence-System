@@ -582,6 +582,11 @@ class Gate:
         return abs((px - self.x1) * self._dy -
                    (py - self.y1) * self._dx) / self._len
 
+    def _along(self, px: int, py: int) -> float:
+        """Where the point projects onto the gate: 0 at (x1,y1), 1 at (x2,y2)."""
+        return ((px - self.x1) * self._dx +
+                (py - self.y1) * self._dy) / (self._len * self._len)
+
     def update_multi(self,
                      tid: int,
                      body_cx: Optional[int], body_cy: Optional[int],
@@ -617,11 +622,18 @@ class Gate:
 
         dist    = self._dist(cx, cy)
         reset_d = cross_dist * self.RESET_DIST_MULT
+        # ★ FIX: only the drawn segment counts. Distance and side were measured
+        # against the infinite line through the two end points, so anyone
+        # crossing that line anywhere in the frame was counted, and two gates
+        # drawn on the same row (left and right halves) counted the same people.
+        t   = self._along(cx, cy)
+        tol = cross_dist / self._len
+        off_segment = t < -tol or t > 1.0 + tol
 
-        if dist > cross_dist:
+        if dist > cross_dist or off_segment:
             self._side_mem[tid]    = self._raw_side(cx, cy)
             self._zone_frames[tid] = 0
-            if dist > reset_d:
+            if dist > reset_d or off_segment:
                 self._crossed.discard(tid)
             return None
 

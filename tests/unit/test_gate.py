@@ -75,3 +75,14 @@ def test_manager_ignores_untracked_boxes(cm):
         box = np.array([[x - 20, 300, x + 20, 420]], dtype=np.float32)
         gm.update_tracking(box, np.array([7]))
     assert gm.total_entry == 1
+
+
+def test_only_the_drawn_segment_counts(cm):
+    # Two gates on the same row, left and right halves of the frame: someone
+    # crossing on the left must not be counted by the right-hand gate.
+    left = cm.Gate(0, 100, 400, 600, 400, (0, 220, 255))
+    right = cm.Gate(1, 700, 400, 1200, 400, (0, 220, 255))
+    for g in (left, right):
+        for y in range(300, 500, 10):
+            g.update(1, 350, y)
+    assert (left.entry + left.exit, right.entry + right.exit) == (1, 0)

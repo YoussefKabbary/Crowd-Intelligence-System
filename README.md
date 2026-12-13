@@ -310,6 +310,10 @@ What changed:
   scale) and the *network input* steps down in 32 px steps, judged on the time
   detection takes rather than on how fast frames arrive, which a 15 fps camera
   used to read as "too slow".
+- **A gate counts only its own segment.** Crossings were tested against the
+  infinite line through a gate's end points, so two gates drawn on the same row
+  (say, the left and right halves of a street) counted the same people. Found
+  while recording the demo; a unit test now covers it.
 - **Session report figures cover the session.** "Frames" was the clip's frame
   number at exit (it restarts every time a looping file starts over), "Avg
   infer ms" was the last 60 passes, and "Forecast MAE 5s" was one sample of a
