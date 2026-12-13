@@ -9,7 +9,9 @@ of assumed.
     venv\\Scripts\\python.exe tools\\bench_speed.py path\\to\\clip.mp4 [frames]
 
 Settings come from the app's own Config (CROWD_MASTER_* environment variables
-still apply), so the numbers match what the app does on this machine.
+still apply), so the numbers match what the app does on this machine. Models
+load the way the app loads them: a TensorRT engine next to a .pt is used when
+one exists. Set CROWD_MASTER_TRT=0 to measure PyTorch.
 """
 import importlib.util
 import os
@@ -37,14 +39,22 @@ def pct(values, q):
     return values[min(len(values) - 1, int(round(q * (len(values) - 1))))]
 
 
+def first_param(module):
+    """First weight tensor of a torch module, or None (a TensorRT engine has none)."""
+    params = getattr(module, "parameters", None)
+    return next(params(), None) if callable(params) else None
+
+
 def dtype_of(yolo):
     """dtype of the weights the predictor actually runs, not the ones we loaded."""
     backend = getattr(getattr(yolo, "predictor", None), "model", None)
     if backend is None:
-        return next(yolo.model.parameters()).dtype
-    inner = getattr(backend, "model", backend)
-    weights = next(inner.parameters()).dtype
-    return f"{weights} (fp16 flag {getattr(backend, 'fp16', '?')})"
+        p = first_param(yolo.model)
+        return p.dtype if p is not None else "TensorRT engine"
+    p = first_param(getattr(backend, "model", backend))
+    if p is None:
+        return "TensorRT engine (precision set when it was built)"
+    return f"{p.dtype} (fp16 flag {getattr(backend, 'fp16', '?')})"
 
 
 def main():
@@ -57,13 +67,16 @@ def main():
     cfg = cm.Config()
     # Older versions have no yolo_kw: they called YOLO with no half / imgsz.
     kw = cm.yolo_kw(cfg) if hasattr(cm, "yolo_kw") else {}
-    body = cm.YOLO(cfg.BODY_MODEL).to(cfg.DEVICE)
-    if cfg.USE_FP16 and not kw:
-        body.model.half()           # what the old main() did
-    try:
-        body.model.fuse()
-    except Exception:
-        pass
+    if hasattr(cm, "load_yolo"):    # the app's own loader: engine if built, else .pt
+        body = cm.load_yolo(cfg.BODY_MODEL, cfg.DEVICE)
+    else:
+        body = cm.YOLO(cfg.BODY_MODEL).to(cfg.DEVICE)
+        if cfg.USE_FP16 and not kw:
+            body.model.half()       # what the old main() did
+        try:
+            body.model.fuse()
+        except Exception:
+            pass
     head_args = (cfg.HEAD_MODEL, cfg.DEVICE, cfg.HEAD_CONF_BASE,
                  cfg.HEAD_IOU, cfg.HEAD_PERSIST_FRAMES)
     head = cm.HeadDetector(*head_args, predict_kw=kw) if kw else cm.HeadDetector(*head_args)
@@ -85,8 +98,10 @@ def main():
         if not ok:
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             continue
-        small = cv2.resize(frame, (cfg.FRAME_W, cfg.FRAME_H)) \
-            if hasattr(cfg, "FRAME_W") else cv2.resize(frame, (960, 540))
+        if hasattr(cm, "infer_size"):   # the app's working size: long side INFER_W, aspect kept
+            small = cv2.resize(frame, cm.infer_size(frame.shape[1], frame.shape[0], cfg.INFER_W))
+        else:
+            small = cv2.resize(frame, (960, 540))
 
         sync(); t0 = time.perf_counter()
         res = body.track(small, **track_kwargs)

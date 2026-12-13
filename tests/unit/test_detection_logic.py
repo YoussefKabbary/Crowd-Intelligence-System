@@ -148,6 +148,69 @@ def test_target_fps_zero_disables_it(worker):
     assert worker._imgsz == 960
 
 
+def test_a_configured_size_below_the_floor_is_its_own_floor(worker):
+    worker.cfg.IMGSZ = worker._imgsz = 256
+    feed(worker, 500.0)
+    assert worker._imgsz == 256        # "stepping down" must never raise it to 320
+
+
+# ── The detection loop survives a failing frame ─────────────────────
+@pytest.fixture
+def looping(cm, worker, monkeypatch):
+    """A worker whose loop reads queued frames; _process is swapped per test."""
+    import queue
+    import threading
+    worker.detect_queue = queue.Queue()
+    worker._stop = threading.Event()
+    worker.result = cm.DetectionResult()
+    monkeypatch.setattr(cm.time, "sleep", lambda s: None)
+    return worker
+
+
+def run_loop(w, outcomes):
+    """Feed one frame per outcome (an exception to raise, or None) and run
+    the loop until they are used up. Returns the frame ids processed."""
+    seen = []
+
+    def process(frame_id, frame):
+        seen.append(frame_id)
+        if len(seen) == len(outcomes):
+            w._stop.set()
+        if outcomes[frame_id] is not None:
+            raise outcomes[frame_id]
+
+    w._process = process
+    w._stop.clear()
+    for i in range(len(outcomes)):
+        w.detect_queue.put((i, None))
+    w._loop()
+    return seen
+
+
+def test_a_failing_frame_does_not_stop_detection(looping):
+    seen = run_loop(looping, [None, RuntimeError("boom"), None, None])
+    assert seen == [0, 1, 2, 3]
+    assert looping.result.detection_error == ""
+
+
+def test_persistent_failure_is_shown_not_hidden(looping):
+    run_loop(looping, [RuntimeError("boom")] * 12)
+    assert looping.result.detection_error == "DETECTION STOPPED: boom"
+
+
+def test_the_error_clears_once_detection_recovers(looping):
+    run_loop(looping, [RuntimeError("boom")] * 10 + [None])
+    assert looping.result.detection_error == ""
+
+
+def test_out_of_memory_shrinks_the_network_input(looping):
+    oom = RuntimeError("CUDA out of memory. Tried to allocate 20.00 MiB")
+    run_loop(looping, [oom])
+    assert looping._imgsz == 832
+    run_loop(looping, [oom] * 8)
+    assert looping._imgsz == 320       # never below the floor
+
+
 # ── Head tracker (no model: detections are injected) ────────────────
 @pytest.fixture
 def heads(cm):
@@ -177,3 +240,9 @@ def test_a_moving_head_keeps_one_track(heads):
     heads.frames = [[(100 + 10 * i, 100, 0.9)] for i in range(10)]
     counts = [heads.detect(None)[1] for _ in range(10)]
     assert max(counts) == 1
+
+
+# ── Report figures ──────────────────────────────────────────────────
+def test_a_component_that_did_not_run_reports_off(cm):
+    assert cm.fmt_metric(None) == "off"     # not 0.00, which would read as perfect
+    assert cm.fmt_metric(1.5) == "1.50"

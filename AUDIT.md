@@ -4,6 +4,9 @@ Full review of v5.2, everything reproduced by running the code on the target
 machine (RTX 3050 Laptop, CUDA 13.0, torch 2.11.0+cu130, ultralytics 8.4.99).
 The result is v5.3.
 
+> v5.2 and v5.3 are the internal version numbers used before the public
+> releases. The v5.3 fixes are part of every release from v2.1 on.
+
 ---
 
 ## Headline results
@@ -212,12 +215,12 @@ Count-based alerts still evaluate every tick.
 
 ## Measurements worth keeping
 
-> **Correction (after-enhancement branch).** The numbers in this audit were
+> **Correction (v2.2).** The numbers in this audit were
 > taken with 960×540 *frames*, but the models resized them to 640 px and ran in
 > FP32: no `imgsz` reached the predict call, and the `model.half()` call was
 > undone by ultralytics. The "FP16" labels below are therefore wrong, and the
-> `s`-faster-than-`n` result does not hold at a real 960 px input (44.4 ms vs
-> 39.6 ms). Current figures and the script that produces them are in the
+> `s`-faster-than-`n` result does not hold at a real 960 px input (49.0–50.5 ms
+> vs 40.6–46.3 ms). Current figures and the script that produces them are in the
 > README, "Input size and precision, measured".
 
 **`yolov8s` is faster than `yolov8n` here** — 18.6 ms vs 25.0 ms at 960×540 FP16.

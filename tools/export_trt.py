@@ -9,6 +9,9 @@ TensorRT version it was built with, so build it on the machine that uses it.
 The app then uses the engines on its own (CROWD_MASTER_TRT=0 turns that
 off) and falls back to the .pt files if an engine does not load.
 Needs TensorRT 10.x: 11.x builds FP16 only through nvidia-modelopt.
+An engine accepts inputs up to twice the size it was built at (1280 px for the
+default 640), which covers crowd mode at 960. For a larger CROWD_MASTER_IMGSZ,
+build with that size.
 """
 
 import sys

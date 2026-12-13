@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/PyTorch-CUDA%20%7C%20CPU-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/OpenCV-realtime-5C3EE8?style=flat-square&logo=opencv&logoColor=white" alt="OpenCV">
   <img src="https://img.shields.io/badge/license-all%20rights%20reserved-8B0000?style=flat-square" alt="All rights reserved">
-  <img src="https://img.shields.io/badge/version-2.0.0-0969DA?style=flat-square" alt="v2.0.0">
+  <img src="https://img.shields.io/badge/version-2.2.0-0969DA?style=flat-square" alt="v2.2.0">
 </p>
 
 <p align="center">
@@ -26,8 +26,8 @@
 
 <table>
 <tr>
-<td width="25%" align="center"><h3>4–47 %</h3><sub>faster detection than v2.1<br>same or more people found</sub></td>
-<td width="25%" align="center"><h3>+33 %</h3><sub>people found in a dense crowd<br>with crowd mode (960 px)</sub></td>
+<td width="25%" align="center"><h3>2×</h3><sub>faster detection than v2.1 with TensorRT<br>same or more people found</sub></td>
+<td width="25%" align="center"><h3>+56 %</h3><sub>people detected at a distance<br>with crowd mode (960 px)</sub></td>
 <td width="25%" align="center"><h3>6 / 6</h3><sub>gate-counting<br>regression cases pass</sub></td>
 <td width="25%" align="center"><h3>28</h3><sub>issues audited<br>and fixed</sub></td>
 </tr>
@@ -137,7 +137,7 @@ This project keeps its measurements in the open, including the unflattering ones
 > **Detection accuracy on real footage is unmeasured.** Every published figure
 > here is a speed measurement. There is a harness for measuring accuracy
 > ([below](#measuring-accuracy)); it needs frames counted by hand, and those do
-> not exist yet. That includes the "+33 % people found" in crowd mode: those
+> not exist yet. That includes the "+56 % people detected" in crowd mode: those
 > are more detections, and whether every one is a real person is not yet
 > checked.
 
@@ -147,11 +147,17 @@ This project keeps its measurements in the open, including the unflattering ones
 broken, how each finding was reproduced, and what remains open. A few of those
 findings came from writing the tests rather than from reading the code.
 
+**v2.2** (this version) — measured speed-ups: TensorRT engines, the two
+networks run in parallel, and the input size and precision the config states.
+The detection loop now reports a failure on screen and in the API instead of
+dying quietly. Unit tests and CI run on every push.
+
 **v3, in progress** — watchlist identity matching (face / appearance
 re-identification / gait), gated on whether a camera's pixels actually support
 the method. Held back deliberately: it is written but not yet verified against a
-measured false-accept rate, and it does not ship until it is. On the
-`phase3-identity` branch.
+measured false-accept rate, and it does not ship until it is. Developed in
+its own repository, [Crowd-Master-v3](https://github.com/YoussefKabbary/Crowd-Master-v3),
+marked work in progress.
 
 ---
 
@@ -234,14 +240,15 @@ Everything is overridable by environment variable — no code edits needed.
 ### Model choice
 
 Measured with `tools/bench_speed.py` on the Glasgow crowd clip (about 22 people
-in view), 500 frames, 960 px input, FP32, RTX 3050 laptop:
+in view), 500 frames, 960 px input, PyTorch FP32 (`CROWD_MASTER_TRT=0`), RTX 3050
+laptop, two rounds with the models alternating:
 
 | Models | body + head per frame | people found per frame |
 |---|---|---|
-| `yolov8s` + `yolov8s-pose` (default) | 44.4 ms | 22.5 |
-| `yolov8n` + `yolov8n-pose` | 39.6 ms | 21.3 |
+| `yolov8s` + `yolov8s-pose` (default) | 49.0–50.5 ms | 22.5 |
+| `yolov8n` + `yolov8n-pose` | 40.6–46.3 ms | 21.3 |
 
-`s` costs about 5 ms more and finds about 5 % more people, so it stays the
+`s` costs 4–8 ms more and finds about 6 % more people, so it stays the
 default. An earlier version of this README said `s` was the faster of the two;
 that was measured while the input size and precision were not what the README
 claimed (next section), and it no longer holds.
@@ -257,21 +264,33 @@ and `tools/bench_speed.py` prints what actually ran.
 ### The whole detection pass, measured
 
 `tools/profile_worker.py` runs the real detection thread (tracking, pose,
-fusion, gates, density) on a clip and times each stage. 400 frames, RTX 3050
-laptop; all three were run back to back so they share the same machine state
-(absolute numbers move by 20 % or more between sessions on this laptop, so only
-compare within one table):
+fusion, gates, density) on a clip and times each stage. 300 frames per run,
+RTX 3050 laptop, with the input size held fixed (`CROWD_MASTER_TARGET_FPS=0`)
+so each column runs at the size in its header. The four set-ups ran one after
+another, three rounds in a row; the table is the quietest round. Absolute times
+on this laptop move by 30 % or more with background load, so compare within
+the table only.
 
-| Clip | v2.1 (640 px) | this version, 640 px (default) | this version, 960 px |
-|---|---|---|---|
-| Hallway, 1–2 people close up | 36.3 ms · 0.9 people | **29.0 ms** · 0.9 | 41.9 ms · 0.9 |
-| Glasgow, dense crowd | 54.1 ms · 15.9 | **52.1 ms** · 16.0 | 45.4 ms · **21.1** |
-| Shibuya, distant people | 50.1 ms · 3.4 | **26.7 ms** · 3.6 | 50.5 ms · 3.5 |
+| Clip | v2.1, 640 px | v2.2, PyTorch, 640 px | v2.2, TensorRT, 640 px | v2.2, TensorRT, 960 px (crowd mode) |
+|---|---|---|---|---|
+| Hallway, 1–2 people close up | 25.5 ms · 0.6 people | 22.1 ms · 0.6 | **12.0 ms** · 0.6 | 18.0 ms · 0.6 |
+| Glasgow, dense crowd | 35.1 ms · 18.6 | 32.3 ms · 19.7 | **16.9 ms** · 19.8 | 23.3 ms · **22.2** |
+| Shibuya, distant people | 30.7 ms · 3.6 | 24.2 ms · 3.6 | **14.7 ms** · 3.6 | 21.0 ms · **5.6** |
 
-At the same input size this version is faster on every clip and finds at least
-as many people, so 640 is the default. **Crowd mode** (`CROWD_MASTER_IMGSZ=960`)
-found a third more people in the dense Glasgow crowd and nothing extra where
-people are large, where it only costs time; use it for wide shots of crowds.
+Across all three rounds:
+
+- **TensorRT** was the fastest set-up on every clip in every round: 30–58 %
+  less time than PyTorch at the same size, with practically the same
+  detections (19.8 vs 19.7 people on Glasgow), and 1.7–3.0× faster than v2.1.
+- **v2.2 on PyTorch** beat v2.1 in 8 of the 9 pairs. The exception was Glasgow
+  in the first round, while the machine was still busy.
+- **Crowd mode** (`CROWD_MASTER_IMGSZ=960`) on TensorRT was faster than PyTorch
+  at 640 in all 9 pairs. Compared with 640 px it found 12 % more people in the
+  dense crowd, 56 % more at a distance, and nothing extra in the close-up
+  hallway, where it only costs time. Use it for wide shots of crowds.
+- v2.1 shrank the frame under load, which is why its Glasgow count moved
+  between rounds (15.8–18.6). v2.2 keeps the size you set.
+
 These are detections at conf 0.25, not verified matches; precision needs
 labelled frames (`tests/measure_accuracy.py`).
 
@@ -305,26 +324,20 @@ An engine runs only on the GPU and TensorRT version it was built with, so
 each one is tried on a blank image at load and the `.pt` is used if it fails.
 TensorRT 11 builds FP16 only through `nvidia-modelopt`, so use 10.x.
 
-Same 400 frames, same machine state, PyTorch FP32 vs TensorRT FP16:
-
-| Clip | PyTorch | TensorRT |
-|---|---|---|
-| Glasgow, 640 px | 29.6 ms (p95 36.0) · 19.7 people | **19.1 ms** (p95 23.3) · 19.8 |
-| Shibuya, 640 px | 27.0 ms (p95 34.3) · 3.6 | **16.4 ms** (p95 19.9) · 3.6 |
-| raw_crowd_a, 640 px | 29.6 ms (p95 37.1) · 0.8 | **21.8 ms** (p95 31.0) · 0.8 |
-| Glasgow, crowd mode 960 px | 44.3 ms · 21.6 (adaptive size fell to 832) | **25.8 ms** · **22.4** (held 960) |
-
-Same detections, 26–39 % less time. With TensorRT, crowd mode is faster than
-PyTorch at 640 and finds more people.
+With the engines built, the table above shows what they do: the same
+detections as PyTorch at the same input size (within FP16 rounding) in
+30–58 % less time, and crowd mode at 960 px running faster than PyTorch at 640.
 
 One idea measured and rejected: using the pose model alone for bodies too.
 It halves the GPU work, but found 29 % fewer people on Glasgow and 75 % fewer
 on Shibuya.
 
-FP16 is now off by default because it did not help here: body inference took
-9.5 ms in FP32 and 10.5 ms in FP16 over 1000 frames. At batch size 1 a model
-this small is limited by kernel launches rather than arithmetic. Turn it on with
-`CROWD_MASTER_FP16=1` and re-measure on a different GPU.
+FP16 in PyTorch is off by default because it did not help here: body inference
+took 8.9–11.3 ms in FP32 and 11.2–12.3 ms in FP16 (two alternating rounds of
+1000 frames). At batch size 1 a model this small is limited by kernel launches
+rather than arithmetic. Turn it on with `CROWD_MASTER_FP16=1` and re-measure on
+a different GPU. The TensorRT engines are FP16 too, and they are the fast path:
+TensorRT fuses the layers, which removes most of those launches.
 
 ```
 venv\Scripts\python.exe tools\bench_speed.py clip.mp4 500      # the two networks alone

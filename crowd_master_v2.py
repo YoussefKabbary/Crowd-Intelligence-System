@@ -208,6 +208,15 @@ def safe_wait_key(delay: int = 1) -> int:
 # ══════════════════════════════════════════════════════════════
 #  CONFIG  — single source of truth for all settings
 # ══════════════════════════════════════════════════════════════
+# One version string for the window, the report and the API; matches the README badge.
+APP_VERSION = "2.2.0"
+
+
+def fmt_metric(value) -> str:
+    """A report figure, or "off" for one whose component did not run (None)."""
+    return "off" if value is None else f"{value:.2f}"
+
+
 class Config:
     # ── Paths - Cross-Platform with Environment Variables ──────
     # Set VIDEO_PATH environment variable or put test_video.mp4 in same folder
@@ -254,9 +263,10 @@ class Config:
 
     # ── Models ─────────────────────────────────────────────────
     # Measured at a real 960 px input (tools/bench_speed.py, glasgow, 500
-    # frames): yolov8s pair 44.4 ms / 22.5 people, yolov8n pair 39.6 ms / 21.3.
-    # s costs ~5 ms and finds ~5 % more. (The older note here, "s is faster
-    # than n", was measured at 640 px FP32 while labelled 960 FP16.)
+    # frames, PyTorch FP32, two alternating rounds): yolov8s pair 49.0-50.5 ms /
+    # 22.5 people, yolov8n pair 40.6-46.3 ms / 21.3. s costs 4-8 ms and finds
+    # ~6 % more. (The older note here, "s is faster than n", was measured at
+    # 640 px FP32 while labelled 960 FP16.)
     # Using the pose model alone for bodies too halves the GPU work but found
     # 29 % fewer people on glasgow and 75 % fewer on shibuya, so both stay.
     BODY_MODEL  = os.getenv("CROWD_MASTER_BODY_MODEL", "yolov8s.pt")
@@ -439,30 +449,25 @@ class Config:
     # model.half() on the weights alone is undone by ultralytics, which
     # rebuilds the backend in FP32 unless the precision reaches the call — the
     # earlier code logged FP16 while running FP32.
-    # Measured with tools/bench_speed.py on an RTX 3050 laptop, 1000 frames:
-    # body inference 9.5 ms FP32 vs 10.5 ms FP16. At batch size 1 a model
+    # Measured with tools/bench_speed.py on an RTX 3050 laptop, PyTorch, two
+    # alternating rounds of 1000 frames: body inference 8.9-11.3 ms FP32 vs
+    # 11.2-12.3 ms FP16. (The TensorRT engines are FP16 and are the fast path;
+    # this flag is about PyTorch.) At batch size 1 a model
     # this small is bound by kernel launches, not arithmetic, so FP16 buys
     # nothing here. Re-measure before turning it on for another GPU.
     USE_FP16 = (DEVICE == "cuda") and (os.getenv("CROWD_MASTER_FP16", "0") == "1")
 
     # ── Network input size ───────────────────────────────────
     # Frames are resized so their long side is INFER_W (960x540 for 16:9,
-    # aspect kept) for tracking, then letterboxed to this size for the network. Before this
-    # was passed, ultralytics silently used its default of 640.
-    # Measured with tools/bench_speed.py (body+head, conf 0.25, 300 frames):
-    #   glasgow  20 people/frame:  640 -> 19.7 found, 35.5 ms   960 -> 22.2, 44.0 ms
-    #   shibuya  sparse, distant:  640 ->  3.6 found, 30.1 ms   960 ->  5.6, 41.7 ms
-    # Whole detection pass (tools/profile_worker.py, 400 frames, all versions
-    # run back to back on the same machine state):
-    #                 v2.1 (640)        this, 640         this, 960
-    #   hallway       36.3 ms / 0.9     29.0 ms / 0.9     41.9 ms / 0.9
-    #   glasgow       54.1 ms / 15.9    52.1 ms / 16.0    45.4 ms / 21.1
-    #   shibuya       50.1 ms / 3.4     26.7 ms / 3.6     50.5 ms / 3.5
-    # 640 is the default: faster than v2.1 on every clip and finds at least as
-    # many people. 960 finds a third more in a dense crowd of small figures
-    # (glasgow) and nothing extra where people are large (hallway), where it
-    # only costs time — so it is a setting for crowd scenes, not the default.
-    # Detections, not verified matches: precision needs labelled frames.
+    # aspect kept) for tracking, then letterboxed to this size for the network.
+    # Before this was passed, ultralytics silently used its default of 640.
+    # 640 is the default. 960 ("crowd mode") found 12 % more people in a dense
+    # crowd and 56 % more at a distance, and nothing extra where people are
+    # large, where it only costs time, so it is a setting for crowd scenes.
+    # The measurements are in the README ("The whole detection pass,
+    # measured", tools/profile_worker.py), kept in one place so they cannot
+    # drift apart. Detections, not verified matches: precision needs
+    # labelled frames.
     IMGSZ = int(os.getenv("CROWD_MASTER_IMGSZ", "640"))
 
     # ── Adaptive network size ─────────────────────────────────
@@ -1071,6 +1076,9 @@ class DetectionResult:
         # a real image for optical-flow anomaly detection and for the brightness
         # term of drift detection; it used to be handed a constant.
         self.scene_gray: Optional[np.ndarray] = None
+        # Non-empty while detection is failing. "Nobody is here" and "nothing
+        # is looking" must look different on screen and in the API.
+        self.detection_error = ""
 
     def update(self, **kwargs):
         with self._lock:
@@ -1238,6 +1246,7 @@ def load_yolo(path: str, device: str) -> "YOLO":
             model = YOLO(str(engine), task="pose" if "pose" in engine.name else "detect")
             model.predict(np.zeros((64, 64, 3), np.uint8), imgsz=64, verbose=False)
             logger.info("%s: TensorRT engine %s", path, engine.name)
+            model.backend_name = "TensorRT"     # shown in the session report
             return model
         except Exception as e:
             logger.warning("%s: engine %s unusable (%s), using the .pt", path, engine.name, e)
@@ -1248,6 +1257,7 @@ def load_yolo(path: str, device: str) -> "YOLO":
             model.model.fuse()
         except Exception:
             pass
+    model.backend_name = "PyTorch" if str(path).endswith(".pt") else Path(path).suffix.lstrip(".")
     return model
 
 
@@ -2089,16 +2099,69 @@ class DetectionWorker(threading.Thread):
             max_workers=1, thread_name_prefix="HeadDetector")
 
     def run(self):
+        """Drive the detection loop, and never die quietly.
+
+        ★ FIX: an exception in this thread used to end it. The application
+        carried on (window, HUD, CSV, API) showing the last result or zeros,
+        because a dead detector and an empty scene look the same from the
+        outside. A CUDA out-of-memory on a laptop GPU is enough to cause it.
+        Now a failure is logged, the GPU cache is dropped, the network input
+        shrinks if memory ran out, and the loop carries on with the next frame.
+        If failures persist, the HUD and the API say DETECTION STOPPED rather
+        than implying an empty room.
+        """
         self._warm_up()
         try:
-            while not self._stop.is_set():
-                try:
-                    frame_id, frame = self.detect_queue.get(timeout=0.1)
-                except queue.Empty:
-                    continue
-                self._process(frame_id, frame)
+            self._loop()
         finally:
             self._head_pool.shutdown(wait=False)
+
+    def _imgsz_floor(self) -> int:
+        """Smallest network input the adaptive size may use: IMGSZ_MIN, or the
+        configured size itself when that is already smaller."""
+        return min(int(self.cfg.IMGSZ_MIN), int(self.cfg.IMGSZ))
+
+    def _loop(self):
+        consecutive = 0
+        while not self._stop.is_set():
+            try:
+                frame_id, frame = self.detect_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                self._process(frame_id, frame)
+                if consecutive:
+                    logger.info("Detection recovered after %d failed frame(s).",
+                                consecutive)
+                    consecutive = 0
+                    self.result.update(detection_error="")
+            except Exception as e:
+                consecutive += 1
+                msg = str(e).splitlines()[0] if str(e).strip() else repr(e)
+                logger.error("Detection failed on frame %s (%d in a row): %s",
+                             frame_id, consecutive, msg)
+                if "out of memory" in msg.lower():
+                    # Shrink the network input as well as clearing the cache:
+                    # on a 4 GB laptop GPU, coming back at the same size usually
+                    # just fails again.
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    self._imgsz = max(self._imgsz_floor(), self._imgsz - 128)
+                    self._plain_ms.clear()
+                    logger.warning(
+                        "GPU out of memory: cleared the cache and dropped the "
+                        "network input to %d px. Close other GPU applications, "
+                        "or set CROWD_MASTER_DEVICE=cpu.", self._imgsz)
+                if consecutive >= 10:
+                    self.result.update(
+                        detection_error=f"DETECTION STOPPED: {msg[:60]}")
+                    if consecutive == 10:
+                        logger.error(
+                            "Detection has failed 10 frames running. Counts from "
+                            "here are the absence of detection, not an empty scene.")
+                    time.sleep(0.5)
 
     def _adapt_imgsz(self) -> None:
         """Step the network input size toward what keeps up with TARGET_FPS.
@@ -2114,7 +2177,7 @@ class DetectionWorker(threading.Thread):
         rate = 1000.0 / max(float(np.mean(self._plain_ms)), 1e-3)
         new = self._imgsz
         if rate < target * 0.8:
-            new = max(int(self.cfg.IMGSZ_MIN), self._imgsz - 32)
+            new = max(self._imgsz_floor(), self._imgsz - 32)
         elif rate > target * 1.1:
             new = min(int(self.cfg.IMGSZ), self._imgsz + 64)
         if new != self._imgsz:
@@ -2752,7 +2815,7 @@ class PeakTimeTracker:
         lines.append(f"  Display FPS (avg) : {session_stats.get('display_fps', 0):.1f}")
         lines.append(f"  Online updates    : {session_stats.get('updates', 0)}")
         lines.append(f"  Drift events      : {session_stats.get('drifts', 0)}")
-        lines.append(f"  CNN MAE vs YOLO   : {session_stats.get('mae_cnn', 0):.2f}")
+        lines.append(f"  CNN MAE vs YOLO   : {fmt_metric(session_stats.get('mae_cnn'))}")
         lines.append(f"  Forecaster MAE 5s : {session_stats.get('mae_lstm', 0):.2f}")
         lines.append("")
 
@@ -2825,7 +2888,7 @@ class PeakTimeTracker:
 
         lines.append("")
         lines.append("── DETECTION QUALITY SUMMARY ──────────────────────────────────")
-        lines.append(f"  Avg CNN MAE vs YOLO : {session_stats.get('mae_cnn',0):.2f}")
+        lines.append(f"  Avg CNN MAE vs YOLO : {fmt_metric(session_stats.get('mae_cnn'))}")
         lines.append(f"  Forecast MAE (5s)   : {session_stats.get('mae_lstm',0):.2f}")
         avg_ms = session_stats.get('avg_infer_ms', 0)
         fps_est = 1000.0/max(avg_ms,1)
@@ -3307,7 +3370,7 @@ def start_api(result: DetectionResult, gate_mgr: GateManager, cfg: Config):
         from fastapi import FastAPI, Header, HTTPException
         from fastapi.middleware.cors import CORSMiddleware
         import uvicorn
-        app = FastAPI(title="Crowd Master API v5")
+        app = FastAPI(title=f"Crowd Master API v{APP_VERSION}")
         origins = list(getattr(cfg, "API_ORIGINS", []) or [])
         if origins:
             app.add_middleware(CORSMiddleware, allow_origins=origins)
@@ -3338,6 +3401,9 @@ def start_api(result: DetectionResult, gate_mgr: GateManager, cfg: Config):
                 "drift_score":   s.drift_score,
                 "inference_ms":  s.inference_ms,
                 "adaptive_conf": s.adaptive_conf,
+                # Empty while detection is healthy. When set, the counts in this
+                # response are the absence of detection, not an empty scene.
+                "detection_error": s.detection_error,
             }
 
         @app.get("/api/health")
@@ -3664,6 +3730,12 @@ def draw_dashboard(frame: np.ndarray,
           HudRenderer.C_ALERT if paused else HudRenderer.C_LABEL,
           w - px(10), px(10), S)
 
+    if snap.detection_error:
+        # A zero count with this on screen means nothing is looking, not that
+        # nobody is there.
+        _chip(frame, snap.detection_error, HudRenderer.C_ALERT,
+              w // 2 + px(200), px(44), S)
+
     if not show_stats:
         ok = snap.status == "Normal"
         _chip(frame, f"{snap.final_count} people    {snap.status}",
@@ -3695,7 +3767,7 @@ def generate_pdf_report(peak_track: PeakTimeTracker,
         cv2.line(im, (40,y), (W-40,y), col, 1)
 
     cv2.rectangle(img, (0,0), (W,80), (20,20,20), -1)
-    txt(img, "CROWD MASTER  |  Enterprise Surveillance  v5.0",
+    txt(img, f"CROWD MASTER v{APP_VERSION}  |  Session report",
         30, 50, 0.80, (255,255,255), 2)
     txt(img, f"Generated : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         40, 108, 0.48)
@@ -3710,10 +3782,10 @@ def generate_pdf_report(peak_track: PeakTimeTracker,
         ("Avg infer ms",   f"{session_stats.get('avg_infer_ms',0):.1f}"),
         ("Online updates", str(session_stats.get("updates",0))),
         ("Drift events",   str(session_stats.get("drifts",0))),
-        ("CNN MAE",        f"{session_stats.get('mae_cnn',0):.2f}"),
-        ("LSTM MAE 5s",    f"{session_stats.get('mae_lstm',0):.2f}"),
-        ("Body model",     cfg.BODY_MODEL),
-        ("Head model",     cfg.HEAD_MODEL),
+        ("CNN MAE",        fmt_metric(session_stats.get("mae_cnn"))),
+        ("Forecast MAE 5s", f"{session_stats.get('mae_lstm',0):.2f}"),
+        ("Body model",     f"{cfg.BODY_MODEL} ({getattr(cfg, 'BODY_BACKEND', '') or 'PyTorch'})"),
+        ("Head model",     f"{cfg.HEAD_MODEL} ({getattr(cfg, 'HEAD_BACKEND', '') or 'PyTorch'})"),
         ("Tracker",        cfg.TRACKER),
         ("Sliced inf.",    "YES" if cfg.USE_SLICED else "NO"),
     ]
@@ -3779,7 +3851,7 @@ def generate_pdf_report(peak_track: PeakTimeTracker,
 
     hrule(img, H-80)
     cv2.rectangle(img, (0,H-60), (W,H), (20,20,20), -1)
-    txt(img, "Crowd Master v5.0  |  Enterprise AI Surveillance",
+    txt(img, f"Crowd Master v{APP_VERSION}",
         40, H-25, 0.42, (200,200,200))
 
     png_path = cfg.PDF_REPORT.replace(".pdf", "_report.png")
@@ -3813,7 +3885,7 @@ def generate_pdf_report(peak_track: PeakTimeTracker,
 # ══════════════════════════════════════════════════════════════
 #  MAIN RUN
 # ══════════════════════════════════════════════════════════════
-WIN_NAME = "Crowd Master v5"
+WIN_NAME = f"Crowd Master v{APP_VERSION}"
 
 
 # ══════════════════════════════════════════════════════════════
@@ -4047,7 +4119,7 @@ class VideoLauncher:
             return cfg.VIDEO_PATH if os.path.exists(cfg.VIDEO_PATH) else None
 
         root = tk.Tk()
-        root.title("Crowd Master v5  —  Select Source")
+        root.title(f"Crowd Master v{APP_VERSION}  —  Select Source")
         root.resizable(False, False)
         root.configure(bg="#1a1a2e")
 
@@ -4066,7 +4138,7 @@ class VideoLauncher:
         hdr = tk.Frame(root, bg=ACCENT, height=4)
         hdr.pack(fill="x")
 
-        tk.Label(root, text="🎥  CROWD MASTER v5",
+        tk.Label(root, text=f"🎥  CROWD MASTER v{APP_VERSION}",
                  font=("Segoe UI", 16, "bold"),
                  bg=BG, fg=ACCENT).pack(pady=(16, 2))
         tk.Label(root, text="Enterprise AI Surveillance Platform",
@@ -4166,7 +4238,7 @@ class VideoLauncher:
         # FP16 toggle (only shown for GPU)
         fp16_var = tk.BooleanVar(value=self.cfg.USE_FP16)
         if self.cfg.DEVICE == "cuda":
-            tk.Checkbutton(dev_frm, text="FP16 (faster)",
+            tk.Checkbutton(dev_frm, text="FP16 (measure first)",
                            variable=fp16_var, font=FONT,
                            bg=BG, fg=WHITE,
                            selectcolor=DARK2,
@@ -4295,6 +4367,9 @@ def run(cfg: Config):
                             cfg.HEAD_CONF_BASE, cfg.HEAD_IOU,
                             cfg.HEAD_PERSIST_FRAMES,
                             predict_kw=yolo_kw(cfg))
+    # Which backend each model really runs on, for the session report.
+    cfg.BODY_BACKEND = getattr(body_yolo, "backend_name", "")
+    cfg.HEAD_BACKEND = getattr(head_det.model, "backend_name", "")
 
     fusion      = DetectionFusion(cfg.FUSION_DIST)
     slicer      = SlicedInference(cfg.SLICE_ROWS, cfg.SLICE_COLS, cfg.SLICE_OVERLAP)
@@ -4454,7 +4529,7 @@ def run(cfg: Config):
                        if max_frames else "stop with Ctrl+C."))
     if display_enabled:
         cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
-    else:
+    elif not getattr(cfg, "HEADLESS", False):    # asked for a window, cannot open one
         logger.warning(
             "OpenCV HighGUI unavailable — running in headless mode (no video window). "
             "To get the video window: pip uninstall -y opencv-python-headless opencv-python && pip install opencv-python"
@@ -4805,7 +4880,9 @@ def run(cfg: Config):
         "frames":       last_frame_id,
         "updates":      learner.updates,
         "drifts":       drift_det.drift_events,
-        "mae_cnn":      feedback.mae_cnn,
+        # The CNN regressor only runs with online learning on; without it its
+        # "error" is just the mean count, which reads like a real error rate.
+        "mae_cnn":      feedback.mae_cnn if cfg.ENABLE_ONLINE_LEARNING else None,
         "mae_lstm":     feedback.mae_lstm,
         "avg_infer_ms": det_worker.avg_infer_ms(),
         "display_fps":  analytics.avg_display_fps(),
@@ -4817,10 +4894,10 @@ def run(cfg: Config):
     generate_pdf_report(peak_track, cfg, session_stats, gate_mgr)
 
     print("\n" + "="*58)
-    print("       CROWD MASTER v5  —  SESSION SUMMARY")
+    print(f"       CROWD MASTER v{APP_VERSION}  —  SESSION SUMMARY")
     print("="*58)
     for k, v in session_stats.items():
-        val = v if isinstance(v, int) else f"{v:.2f}"
+        val = v if isinstance(v, int) else fmt_metric(v)
         print(f"  {k:<24}: {val}")
     print(f"  {'Gates':<24}: {len(gate_mgr.gates)} gate(s)")
     print(f"  {'Total Entry':<24}: {gate_mgr.total_entry}")
@@ -4853,7 +4930,7 @@ if __name__ == "__main__":
 
     # ── Startup validation ─────────────────────────────────────
     logger.info("=" * 70)
-    logger.info("CROWD MASTER v5.1  |  Enterprise AI Surveillance Platform")
+    logger.info("CROWD MASTER v%s", APP_VERSION)
     logger.info("=" * 70)
     logger.info(f"Device   : {cfg.DEVICE.upper()}")
     logger.info(f"FP16     : {'ON' if cfg.USE_FP16 else 'OFF'}")

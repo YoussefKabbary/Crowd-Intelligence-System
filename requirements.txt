@@ -27,3 +27,5 @@ reportlab==5.0.0
 # onnx + onnxruntime   enable the E key (ONNX export of the CNN regressor)
 # ffmpeg on PATH       enables audio playback (the app looks for ffplay)
 #                      winget install ffmpeg
+# tensorrt-cu13==10.16.1.11   TensorRT engines (tools/export_trt.py), NVIDIA only;
+#                      tensorrt-cu12 for CUDA 12 builds of torch
